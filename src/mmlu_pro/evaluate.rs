@@ -819,8 +819,6 @@ pub async fn run_evaluation(
                 };
                 let cot_examples = &cot_examples[..shots];
 
-                let stop = Some(vec!["Question:".to_string()]);
-
                 // Send the request in the configured mode. Both arms yield the
                 // generated text, the server's token usage, and the prompt as it
                 // would be logged.
@@ -840,7 +838,12 @@ pub async fn run_evaluation(
                             top_p: Some(top_p),
                             frequency_penalty: Some(frequency_penalty),
                             presence_penalty: Some(presence_penalty),
-                            stop,
+                            // No stop string: a chat reply ends at the end of
+                            // the assistant turn, and "Question:" can occur
+                            // in a reasoning model's thinking ("Analyze the
+                            // Question:"), where it would end the reply
+                            // before the answer.
+                            stop: None,
                             stream: Some(false),
                             stream_options: None,
                             logprobs: None,
@@ -880,7 +883,9 @@ pub async fn run_evaluation(
                             top_p: Some(top_p),
                             frequency_penalty: Some(frequency_penalty),
                             presence_penalty: Some(presence_penalty),
-                            stop,
+                            // A base model continuing the 5-shot prompt
+                            // writes the next question after its answer.
+                            stop: Some(vec!["Question:".to_string()]),
                             stream: Some(false),
                             logprobs: None,
                         };
@@ -1401,6 +1406,35 @@ mod tests {
                 result.category_stats[CATEGORY].shots_used,
                 BTreeMap::from([(2, 2)])
             );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn chat_mode_sends_no_stop_string() {
+            let mut server = Server::new_async().await;
+            let dir = tempfile::tempdir().unwrap();
+            let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let seen = bodies.clone();
+            let chat = server
+                .mock("POST", "/v1/chat/completions")
+                .with_body_from_request(move |req| {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(req.body().unwrap()).unwrap();
+                    seen.lock().unwrap().push(body);
+                    chat_body().into_bytes()
+                })
+                .expect(2)
+                .create_async()
+                .await;
+
+            let result = run(&config(&server, "chat", None), dir.path())
+                .await
+                .unwrap();
+
+            chat.assert_async().await;
+            let bodies = bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 2);
+            assert!(bodies.iter().all(|b| b.get("stop").is_none()));
+            assert_eq!(result.category_stats[CATEGORY].correct, 2);
         }
 
         #[tokio::test(flavor = "multi_thread")]
