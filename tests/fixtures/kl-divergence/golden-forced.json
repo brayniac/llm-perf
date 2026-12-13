@@ -1,0 +1,34 @@
+{
+  "mode": "forced",
+  "num_prompts_compared": 2,
+  "num_positions_compared": 16,
+  "num_prompts_skipped": 0,
+  "num_positions_censored": 16,
+  "censored_fraction": 1.0,
+  "censored_mass_mean": 0.005282510339263109,
+  "context_tokens": 21,
+  "scored_tokens": 8,
+  "top_n": 20,
+  "aggregate": {
+    "mean": 0.09447885027172886,
+    "median": 0.0590025672847692,
+    "std_dev": 0.08051746335163053,
+    "p95": 0.25177157723619437,
+    "p99": 0.2861316663383615,
+    "max": 0.2861316663383615
+  },
+  "per_prompt": [
+    {
+      "prompt_index": 0,
+      "mean_kl": 0.08794496990751763,
+      "max_kl": 0.2861316663383615,
+      "num_positions": 8
+    },
+    {
+      "prompt_index": 1,
+      "mean_kl": 0.10101273063594009,
+      "max_kl": 0.25177157723619437,
+      "num_positions": 8
+    }
+  ]
+}
