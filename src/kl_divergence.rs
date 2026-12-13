@@ -924,4 +924,235 @@ mod tests {
             "{err}"
         );
     }
+
+    fn top(token: &str, id: Option<u32>, prob: f64) -> TopLogprob {
+        TopLogprob {
+            id,
+            token: token.to_string(),
+            logprob: prob.ln(),
+        }
+    }
+
+    #[test]
+    fn forced_mode_keeps_two_ids_with_the_same_string_apart() {
+        // ids 78449 and 220 both decode to " " (fixture
+        // `completion-forced.jsonl`, case `non_ascii_forced`).
+        let p = vec![top(" ", Some(78449), 0.5), top(" ", Some(220), 0.3)];
+        let q = vec![top(" ", Some(78449), 0.3), top(" ", Some(220), 0.5)];
+        // By id: 0.5 ln(0.5/0.3) + 0.3 ln(0.3/0.5) + 0.2 ln(0.2/0.2)
+        //      = 0.2 ln(5/3) = 0.10216512475319814.
+        let by_id = compute_position_kl(&p, &q, KeyBy::Id).unwrap();
+        assert!((by_id.kl - 0.10216512475319814).abs() < 1e-12, "{by_id:?}");
+        assert!(!by_id.censored);
+        // By string the two entries merge into one " " per side (last value
+        // wins: P 0.3, Q 0.5), which gives 0.3 ln(0.3/0.5) + 0.7 ln(0.7/0.5).
+        let by_token = compute_position_kl(&p, &q, KeyBy::Token).unwrap();
+        assert!((by_token.kl - by_id.kl).abs() > 0.01, "{by_token:?}");
+    }
+
+    #[test]
+    fn forced_mode_refuses_an_entry_without_id() {
+        let p = vec![top("a", Some(1), 0.5)];
+        let q = vec![top("a", None, 0.5)];
+        let err = compute_position_kl(&p, &q, KeyBy::Id)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("candidate top_logprobs entry \"a\" has no id"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn repeated_token_string_counts_once_with_its_last_value() {
+        // P = [b 0.05, a 0.30, x 0.10, b 0.20], Q = [b 0.01, a 0.40, b 0.25, c 0.05].
+        // Each repeated key counts once with its last value, as 0.1.22's
+        // HashMap built by collect() kept it:
+        //   P: a 0.30, x 0.10, b 0.20; sum 0.60, p_rem 0.40
+        //   Q: a 0.40, b 0.25, c 0.05; sum 0.70, q_rem 0.30, q_floor 0.05
+        //   x is missing from Q, so it is censored and scored at q_floor.
+        //   KL = 0.3 ln(0.3/0.4) + 0.1 ln(0.1/0.05) + 0.2 ln(0.2/0.25)
+        //      + 0.4 ln(0.4/0.3) = 0.053454215038330685
+        // Counting the earlier copies instead changes it at each site:
+        //   P sum: p_rem 0.35;  Q sum: q_rem 0.29;
+        //   q_floor: 0.01 (Q's earlier b is its smallest value);
+        //   KL loop: adds 0.05 ln(0.05/0.25).
+        let p = vec![
+            top("b", None, 0.05),
+            top("a", None, 0.30),
+            top("x", None, 0.10),
+            top("b", None, 0.20),
+        ];
+        let q = vec![
+            top("b", None, 0.01),
+            top("a", None, 0.40),
+            top("b", None, 0.25),
+            top("c", None, 0.05),
+        ];
+        let r = compute_position_kl(&p, &q, KeyBy::Token).unwrap();
+        assert!((r.kl - 0.053454215038330685).abs() < 1e-12, "got {}", r.kl);
+        assert!(r.censored);
+        assert!((r.censored_mass - 0.10).abs() < 1e-12, "{r:?}");
+    }
+
+    #[test]
+    fn censored_mass_on_two_positions() {
+        // Position 0: P [a 0.5, b 0.3], Q [a 0.6, c 0.2]; b is censored: 0.3.
+        // Position 1: P [a 0.7, b 0.1, d 0.05], Q [e 0.5, f 0.3]; every P
+        // entry is censored: 0.85. Mean over the two positions: 0.575.
+        let p0 = vec![top("a", None, 0.5), top("b", None, 0.3)];
+        let q0 = vec![top("a", None, 0.6), top("c", None, 0.2)];
+        let p1 = vec![
+            top("a", None, 0.7),
+            top("b", None, 0.1),
+            top("d", None, 0.05),
+        ];
+        let q1 = vec![top("e", None, 0.5), top("f", None, 0.3)];
+        let r0 = compute_position_kl(&p0, &q0, KeyBy::Token).unwrap();
+        let r1 = compute_position_kl(&p1, &q1, KeyBy::Token).unwrap();
+        assert!((r0.censored_mass - 0.3).abs() < 1e-12, "{r0:?}");
+        assert!((r1.censored_mass - 0.85).abs() < 1e-12, "{r1:?}");
+
+        let tok = |tops: Vec<TopLogprob>| TokenLogprob {
+            id: None,
+            token: "t".into(),
+            logprob: -0.1,
+            top_logprobs: tops,
+        };
+        let rec = |a: Vec<TopLogprob>, b: Vec<TopLogprob>| LogprobRecord {
+            prompt_index: 0,
+            prompt: String::new(),
+            tokens: vec![tok(a), tok(b)],
+            context_tokens: None,
+            scored_tokens: None,
+            scored_ids: None,
+            mode: LogprobsMode::Chat,
+        };
+        let rep = compute_kl_report(&[rec(p0, p1)], &[rec(q0, q1)], false).unwrap();
+        assert!((rep.censored_mass_mean - 0.575).abs() < 1e-12, "{rep:?}");
+        assert_eq!(rep.num_positions_censored, 2);
+    }
+
+    /// A forced record for passage `i` scoring `ids`, with C = 4 and one
+    /// top-2 entry per position.
+    fn forced(i: usize, ids: &[u32]) -> LogprobRecord {
+        LogprobRecord {
+            prompt_index: i,
+            prompt: String::new(),
+            tokens: ids
+                .iter()
+                .map(|&id| TokenLogprob {
+                    id: Some(id),
+                    token: format!("t{id}"),
+                    logprob: -0.5,
+                    top_logprobs: vec![
+                        top(&format!("t{id}"), Some(id), 0.6),
+                        top("same", Some(id + 1000), 0.2),
+                    ],
+                })
+                .collect(),
+            context_tokens: Some(4),
+            scored_tokens: Some(ids.len() as u32),
+            scored_ids: Some(ids.to_vec()),
+            mode: LogprobsMode::Forced,
+        }
+    }
+
+    fn forced_err(b: &[LogprobRecord], c: &[LogprobRecord]) -> String {
+        compute_kl_report(b, c, true).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn forced_pair_reports_c_k_and_top_n() {
+        let b = [forced(0, &[1, 2, 3]), forced(1, &[4, 5, 6])];
+        let rep = compute_kl_report(&b, &b, true).unwrap();
+        assert_eq!(rep.mode, LogprobsMode::Forced);
+        assert_eq!(rep.context_tokens, Some(4));
+        assert_eq!(rep.scored_tokens, Some(3));
+        assert_eq!(rep.top_n, Some(2));
+        assert_eq!(rep.num_positions_compared, 6);
+        assert!(rep.aggregate.max < 1e-12);
+    }
+
+    #[test]
+    fn forced_pair_with_different_scored_ids_is_refused() {
+        let err = forced_err(&[forced(0, &[1, 2, 3])], &[forced(0, &[1, 2, 9])]);
+        assert!(
+            err.contains("passage 0: scored_ids differ at position 2"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn forced_pair_with_a_missing_passage_is_refused() {
+        let two = [forced(0, &[1, 2]), forced(1, &[3, 4])];
+        let one = [forced(0, &[1, 2])];
+        let err = forced_err(&two, &one);
+        assert!(
+            err.contains("the candidate has no record for passage 1"),
+            "{err}"
+        );
+        let err = forced_err(&one, &two);
+        assert!(
+            err.contains("the baseline has no record for passage 1"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn forced_pair_with_different_k_is_refused() {
+        let err = forced_err(&[forced(0, &[1, 2, 3])], &[forced(0, &[1, 2])]);
+        assert!(err.contains("scored_tokens = 2"), "{err}");
+    }
+
+    #[test]
+    fn forced_pair_with_different_c_is_refused() {
+        let mut c = forced(0, &[1, 2]);
+        c.context_tokens = Some(5);
+        let err = forced_err(&[forced(0, &[1, 2])], &[c]);
+        assert!(err.contains("context_tokens = 5"), "{err}");
+    }
+
+    #[test]
+    fn forced_pair_with_a_repeated_passage_is_refused() {
+        let err = forced_err(&[forced(0, &[1]), forced(0, &[1])], &[forced(0, &[1])]);
+        assert!(
+            err.contains("baseline has passage 0 more than once"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn forced_pair_with_different_top_n_is_refused() {
+        let mut c = forced(0, &[1, 2]);
+        c.tokens[1].top_logprobs.pop();
+        c.tokens[0].top_logprobs.push(top("extra", Some(77), 0.01));
+        let err = forced_err(&[forced(0, &[1, 2])], &[c]);
+        assert!(
+            err.contains("top-2 logprobs and the candidate top-3"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn forced_capture_with_a_line_that_does_not_parse_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = write_capture(dir.path(), "good.jsonl", &[forced(0, &[1])]);
+        let mut lines = std::fs::read_to_string(&good).unwrap();
+        lines.push_str("\n{\"prompt_index\":1,\"mode\":\"forced\"}\n");
+        let bad = dir.path().join("bad.jsonl");
+        std::fs::write(&bad, &lines).unwrap();
+        let err = run_kl_divergence(&good, &bad, "json", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("a forced capture must parse in full"), "{err}");
+
+        // The same bad line in a chat capture is skipped with a warning.
+        let chat = write_capture(dir.path(), "chat.jsonl", &[record(0, LogprobsMode::Chat)]);
+        let mut lines = std::fs::read_to_string(&chat).unwrap();
+        lines.push_str("\nnot json\n");
+        std::fs::write(&chat, &lines).unwrap();
+        assert_eq!(load_logprob_file(&chat).unwrap().len(), 1);
+    }
 }
