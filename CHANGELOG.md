@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.1.23] - 2026-11-18
+
+### Features
+
+- Trace replay: each call in the per-call log has `shared_tokens`, the leading tokens its rendered prompt shares with the previous call's rendered prompt and reply (null when building the prompt failed). It can exceed `reuse - shortfall` by template tokens that follow the cut, such as a role tag or a system message kept whole. It can fall below it for a prompt built correctly in two cases. When the chat template's generation prompt ends with tokens that the previous reply as rendered in history does not repeat, such as a thinking tag, the shared prefix stops at or a few tokens before the end of the previous prompt. When the cut falls on the template tokens after a user message (for example, reuse equal to the previous prompt's length), replay keeps that message whole and adds filler to it, so the shared prefix ends where the message's content ends. `calls_render_mismatch`, which compares token counts, does not show how much of the reuse the prompt carried. (#212)
+  - Library: `replay::prompt::BuiltCall` and `replay::runner::CallRecord` have a new field, `shared_tokens`; a struct literal must set it.
+
+### Bug Fixes
+
+- Trace replay against a model whose chat template renders message content as is, without trimming it (GLM-5.3-Flash's does; Qwen3.5's trims it), sent less of the reuse the trace asks for, in every release with trace replay (0.1.19 to 0.1.22). Replay searched the rendered prompt for each message's trimmed tokens. Such a template does not contain them when the content starts with whitespace, and the filler words that make up user messages each start with a space. No user message was found, so a call that reused part of a user message was rebuilt from the last assistant message before it, or from the system message alone (nothing, with no system prompt), with new filler. In a simulation of replay's prompt building with GLM-5.3-Flash's template and tokenizer over one hour of a coding-assistant trace, calls shared 69.4% of their prompt tokens with the previous call against the 86.1% the trace asks for within the previous prompt, about four fifths of it. Replay now searches for the untrimmed tokens when the trimmed ones are not found. Against a template that trims content, prompts are byte-identical to before. (#212)
+
+### Security
+
+- Bump quinn-udp 0.5.14 -> 0.5.16 (RUSTSEC-2026-0538). quinn-udp was not compiled into llm-perf (it comes through reqwest's optional `quinn` dependency, which no enabled feature uses); the bump clears the `cargo audit` finding. (#213)
+
 ## [0.1.22] - 2026-11-08
 
 ### Features
