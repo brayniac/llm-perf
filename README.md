@@ -159,8 +159,10 @@ llm-perf convert-trace date.2026-06-03.tar.gz --max-context 131072 \
 `/chat/completions`. `mode = "raw"` sends the prompt text to `/completions`
 with no chat template and captures the token that follows it, which is the
 distribution to measure for a base model; it reads llama-server's response
-shape. Each record in the output carries `mode`, and `kl-divergence` refuses to
-compare a chat capture with a raw one. See `examples/config.example.toml`.
+shape. `mode = "forced"` scores a fixed span of each passage (see
+[Forced mode](#forced-mode-teacher-forced-capture)). Each record in the output
+carries `mode`, and `kl-divergence` refuses to compare captures made in
+different modes. See `examples/config.example.toml`.
 
 `convert-trace` writes one JSON object per session, sorted by start. A session
 carries `session_id`, `start` (RFC 3339), `start_ms` (milliseconds from the
@@ -201,6 +203,120 @@ Without `--from`/`--to`, one partition's session starts can span several
 months (59 to 127 days for 2026-06-02 to 2026-06-04). All kept sessions are
 held in memory before sorting. Peak resident memory was about 0.72 GB for one
 day of input and 1.4 GB for three days.
+
+### Forced mode (teacher-forced capture)
+
+`mode = "forced"` makes the server generate the passage's own tokens and records
+the distribution at each of those positions. A baseline and a quantization are
+then compared on the same tokens after the same context. It requires
+llama-server; it has been run against build b12977.
+
+```toml
+[endpoint]
+base_url = "http://127.0.0.1:8080/v1"
+
+[load]
+total_requests = 1           # required by config validation; logprobs ignores it
+
+[input]
+file = "corpus.jsonl"
+
+[output]
+
+[logprobs]
+enabled = true
+top_logprobs = 20            # 1-20
+output = "baseline.jsonl"
+mode = "forced"
+```
+
+Each line of the `[input]` file is one passage:
+
+```json
+{"text": "The capital of France is Paris. The capital of Germany is Berlin. The capital of Italy is Rome. The capital of Spain is Madrid.", "context_tokens": 16, "scored_tokens": 8}
+```
+
+`context_tokens` (C) is the number of leading tokens sent as the prompt, and
+`scored_tokens` (K) the number of tokens after them that are forced and scored.
+Blank lines are skipped. The corpus is checked before any passage is sent and
+before the output file is created. These are refused:
+
+- a line that does not parse, including a line with a field other than `text`,
+  `context_tokens` and `scored_tokens`;
+- lines that differ in C or K;
+- `context_tokens = 0` or `scored_tokens = 0`;
+- a corpus with no passages;
+- an `[endpoint] max_tokens` other than K (leave it unset, or set it to K).
+
+`[input] sample_size` and `file = "synthetic"` are refused too, because a
+baseline and a quantization must be sent the same passages.
+
+For each passage, llm-perf sends two requests to the server root (`base_url`
+without `/v1`):
+
+1. `POST /tokenize` with `{"content": text, "add_special": true}`. The passage
+   fails if it has fewer than C + K tokens.
+2. `POST /completion` with these fields, where `ids` are the tokens from step 1:
+
+| Field | Value |
+|---|---|
+| `prompt` | `ids[0:C]`, as token ids |
+| `n_predict` | K |
+| `temperature` | 0 |
+| `n_probs` | `top_logprobs` |
+| `grammar` | `root ::= <[s0]> <[s1]> ...`, the token ids `ids[C:C+K]` |
+| `cache_prompt` | `false` |
+
+The response must have exactly K entries, and entry j's token id must be the
+j-th forced id. llama-server returns no entry for a token that ends in the
+middle of a multi-byte character, so a passage whose scored span splits a
+character over several tokens fails on the entry count. Use ASCII corpora.
+
+Any passage failure stops the capture and the command exits non-zero. That
+includes a request that still fails after `[endpoint] max_retries`. The output
+file is then incomplete: discard it.
+
+Each record holds `prompt_index` (the passage's position in the corpus, from 0,
+not counting blank lines), `prompt` (the text), `tokens` (K entries with their
+`top_logprobs` and token ids), `context_tokens`, `scored_tokens`, `scored_ids`
+(the K forced ids) and `mode`.
+
+To compare a quantization with the baseline, run the same config against it with
+another `output`, then:
+
+```bash
+llm-perf kl-divergence baseline.jsonl candidate.jsonl --format json --output report.json
+```
+
+### KL divergence report
+
+`kl-divergence` pairs records by `prompt_index` and positions by their order in
+the record. At each position it computes KL(baseline || candidate) in nats over
+the top-N entries, plus one bucket for the remaining probability. Chat and raw
+captures match entries by token text. Forced captures match them by token id,
+and a pair of forced captures is refused when:
+
+- a passage is missing from either file, or appears twice in one;
+- C or K differ, or a record does not have K token entries;
+- `scored_ids` differ, as with models that tokenize the text differently;
+- the two captures have different top-N;
+- a record lacks `context_tokens`, `scored_tokens` or `scored_ids`, or a
+  `top_logprobs` entry has no `id`;
+- a line does not parse. In a chat or raw capture such a line is skipped with a
+  warning.
+
+A baseline entry that is not in the candidate's top-N is censored: the report
+uses the candidate's smallest returned probability for it.
+`num_positions_censored` and `censored_fraction` count the positions where this
+happened. A position's censored mass is the summed baseline probability of those
+entries, and `censored_mass_mean` is its mean over all positions. Forced reports
+also carry `context_tokens`, `scored_tokens` and `top_n`.
+
+With `--format json`, the report has `per_prompt`, a list with one object per
+compared record: `prompt_index`, `mean_kl`, `max_kl` and `num_positions`. These
+keys are part of the output contract: slipway reads them to compute confidence
+intervals. The default console format omits `per_prompt`, including from the
+file `--output` writes.
 
 ### Trace replay
 

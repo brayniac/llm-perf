@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Features
+
+- `[logprobs] mode = "forced"`: teacher-forced capture through llama-server (run against b12977). Each `[input]` line is a passage, `{"text": ..., "context_tokens": C, "scored_tokens": K}`, with no other fields and the same C and K on every line. llm-perf tokenizes the text (`/tokenize` with `add_special: true`), sends the first C token ids to `/completion` with a grammar that forces the next K, and records the top-N logprobs at each of the K positions, with `context_tokens`, `scored_tokens` and `scored_ids`. Any passage failure stops the capture with a non-zero exit. A forced token that ends inside a multi-byte character gets no entry and fails its passage, so use ASCII corpora. `[input] sample_size`, synthetic input, `context_tokens = 0` and an `[endpoint] max_tokens` other than K are refused. `kl-divergence` matches forced captures by token id and refuses a pair with different passages, C, K, forced ids or top-N; its forced reports carry `context_tokens`, `scored_tokens` and `top_n`.
+  - Library: `config::LogprobsMode` has a new variant, `Forced`, so an exhaustive `match` must handle it. `LogprobRecord` has new fields `context_tokens`, `scored_tokens` and `scored_ids`, and `KlReport` has `context_tokens`, `scored_tokens` and `top_n`; a struct literal must set them. `logprobs::capture_prompt` returns an error for `Forced`. New items: `client::ForcedRequest`, `OpenAIClient::{tokenize_ids, completion_native}`, and `logprobs::{ForcedPassage, load_forced_corpus, forced_grammar, forced_request, parse_forced_response, capture_forced}`.
+- Logprob records keep each token's `id`, on the token and on its `top_logprobs` entries, when the server sends one, as llama-server does, so new chat and raw captures carry ids. Records written without ids still load, and chat and raw comparisons still match by token text.
+  - Library: `client::TokenLogprob` and `client::TopLogprob` have a new field, `id`; a struct literal must set it.
+- `kl-divergence` reports `censored_mass_mean`: a position's censored mass is the summed baseline probability of baseline top-N entries missing from the candidate's top-N, and this is its mean over all positions.
+  - Library: `KlReport` has a new field, `censored_mass_mean`.
+
+### Changes
+
+- `kl-divergence` values for chat and raw captures can differ from v0.1.23's (and v0.1.22's) in the last bits, because probabilities are now summed in the order the server returned them. On the repository's test captures the two agree to 1e-9 relative (plus 1e-15 absolute). Repeated runs on one machine now give identical reports.
+- `kl-divergence` fails on a forced capture with a line that does not parse, instead of skipping the line, since a skipped passage would change the corpus. Chat and raw captures still skip such a line with a warning.
+
 ## [0.1.23] - 2026-11-18
 
 ### Features
