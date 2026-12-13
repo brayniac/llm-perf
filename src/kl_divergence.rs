@@ -215,7 +215,10 @@ fn check_forced_pair(
             ),
         }
     };
-    let (c0, k0) = shape(&baseline[0], "baseline")?;
+    let Some(first) = baseline.first() else {
+        anyhow::bail!("the baseline has no records");
+    };
+    let (c0, k0) = shape(first, "baseline")?;
     let mut top_n = [0usize; 2];
     for (b, c) in baseline.iter().map(|b| (b, c_map[&b.prompt_index])) {
         let i = b.prompt_index;
@@ -225,7 +228,7 @@ fn check_forced_pair(
                 anyhow::bail!(
                     "{side} passage {i} has context_tokens = {rc}, scored_tokens = {rk}; \
                      baseline passage {} has context_tokens = {c0}, scored_tokens = {k0}",
-                    baseline[0].prompt_index
+                    first.prompt_index
                 );
             }
             if r.tokens.len() != k0 as usize {
