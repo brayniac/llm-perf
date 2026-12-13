@@ -420,6 +420,9 @@ async fn run_logprobs_collection(
         .input
         .as_ref()
         .context("the logprobs subcommand requires an [input] section")?;
+    if lp_config.mode == LogprobsMode::Forced {
+        return run_forced_collection(&config, &lp_config, &client, &input.file).await;
+    }
     let file = tokio::fs::File::open(&input.file).await?;
     let reader = tokio::io::BufReader::new(file);
     let mut lines = reader.lines();
@@ -533,6 +536,73 @@ async fn run_logprobs_collection(
         println!("   Output: {}", lp_config.output.display());
     }
 
+    Ok(())
+}
+
+/// The `logprobs` subcommand in forced mode: every passage of the corpus is
+/// sent, in order, and the first failure stops the capture with an error, so
+/// a capture either covers the whole corpus or the command exits non-zero.
+async fn run_forced_collection(
+    config: &Config,
+    lp_config: &llm_perf::config::LogprobsConfig,
+    client: &llm_perf::OpenAIClient,
+    corpus: &std::path::Path,
+) -> Result<()> {
+    use llm_perf::logprobs::{LogprobWriter, capture_forced, load_forced_corpus};
+
+    let contents = tokio::fs::read_to_string(corpus)
+        .await
+        .with_context(|| format!("reading {}", corpus.display()))?;
+    // Checked before the writer creates (and truncates) the output file.
+    let passages = load_forced_corpus(&contents, config.endpoint.max_tokens)
+        .with_context(|| format!("forced-mode corpus {}", corpus.display()))?;
+    info!(
+        "Loaded {} passages (context_tokens = {}, scored_tokens = {})",
+        passages.len(),
+        passages[0].context_tokens,
+        passages[0].scored_tokens
+    );
+
+    let (tx, writer) = LogprobWriter::new(lp_config.output.clone(), 256);
+    let writer_handle = tokio::spawn(writer.run());
+
+    let total = passages.len();
+    let mut fatal = None;
+    for (idx, passage) in passages.iter().enumerate() {
+        debug!("Processing passage {}/{}", idx + 1, total);
+        match capture_forced(client, idx, passage, lp_config.top_logprobs).await {
+            Ok(record) => {
+                // The send fails only after the writer task has ended; its
+                // error is reported below.
+                if tx.send(record).await.is_err() {
+                    break;
+                }
+            }
+            Err(e) => {
+                fatal = Some(e);
+                break;
+            }
+        }
+        if !config.output.quiet && (idx + 1) % 10 == 0 {
+            println!("   Progress: {}/{} passages", idx + 1, total);
+        }
+    }
+
+    drop(tx);
+    let written = writer_handle.await;
+    if let Some(e) = fatal {
+        return Err(e.context("forced capture stopped; the output file is incomplete"));
+    }
+    written
+        .context("logprobs writer task")?
+        .with_context(|| format!("writing {}", lp_config.output.display()))?;
+
+    if !config.output.quiet {
+        println!();
+        println!("Logprobs collection complete");
+        println!("   Passages captured: {}", total);
+        println!("   Output: {}", lp_config.output.display());
+    }
     Ok(())
 }
 

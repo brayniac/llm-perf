@@ -430,6 +430,7 @@ mod tests {
 
     fn make_top_logprob(token: &str, logprob: f64) -> TopLogprob {
         TopLogprob {
+            id: None,
             token: token.to_string(),
             logprob,
         }
@@ -520,6 +521,7 @@ mod tests {
     fn report_counts_censored_positions() {
         // One position fully observed, one censored → fraction 0.5.
         let tok = |tops: Vec<TopLogprob>| TokenLogprob {
+            id: None,
             token: "t".into(),
             logprob: -0.1,
             top_logprobs: tops,
@@ -530,12 +532,18 @@ mod tests {
             prompt_index: 0,
             prompt: String::new(),
             tokens: vec![tok(shared.clone()), tok(shared.clone())],
+            context_tokens: None,
+            scored_tokens: None,
+            scored_ids: None,
             mode: LogprobsMode::Chat,
         }];
         let candidate = vec![LogprobRecord {
             prompt_index: 0,
             prompt: String::new(),
             tokens: vec![tok(shared.clone()), tok(elsewhere)],
+            context_tokens: None,
+            scored_tokens: None,
+            scored_ids: None,
             mode: LogprobsMode::Chat,
         }];
         let rep = compute_kl_report(&baseline, &candidate, false).unwrap();
@@ -556,6 +564,7 @@ mod tests {
             prompt_index: 0,
             prompt: "test".to_string(),
             tokens: vec![TokenLogprob {
+                id: None,
                 token: "hello".to_string(),
                 logprob: -0.5,
                 top_logprobs: vec![
@@ -563,12 +572,16 @@ mod tests {
                     make_top_logprob("hi", -2.0),
                 ],
             }],
+            context_tokens: None,
+            scored_tokens: None,
+            scored_ids: None,
             mode: LogprobsMode::Chat,
         }];
         let candidate = vec![LogprobRecord {
             prompt_index: 0,
             prompt: "test".to_string(),
             tokens: vec![TokenLogprob {
+                id: None,
                 token: "hello".to_string(),
                 logprob: -0.5,
                 top_logprobs: vec![
@@ -576,6 +589,9 @@ mod tests {
                     make_top_logprob("hi", -2.0),
                 ],
             }],
+            context_tokens: None,
+            scored_tokens: None,
+            scored_ids: None,
             mode: LogprobsMode::Chat,
         }];
 
@@ -590,10 +606,14 @@ mod tests {
             prompt_index,
             prompt: String::new(),
             tokens: vec![TokenLogprob {
+                id: None,
                 token: "a".into(),
                 logprob: -0.1,
                 top_logprobs: vec![make_top_logprob("a", -0.1)],
             }],
+            context_tokens: None,
+            scored_tokens: None,
+            scored_ids: None,
             mode,
         }
     }

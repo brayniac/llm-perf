@@ -637,7 +637,7 @@ pub struct LogprobsConfig {
     pub top_logprobs: u8,
     /// Path to write logprobs JSONL output
     pub output: PathBuf,
-    /// How each prompt is sent: `"chat"` (the default) or `"raw"`.
+    /// How each prompt is sent: `"chat"` (the default), `"raw"` or `"forced"`.
     #[serde(default)]
     pub mode: LogprobsMode,
 }
@@ -657,6 +657,12 @@ pub enum LogprobsMode {
     /// capture is the token that follows it. Use this for base (non-instruct)
     /// models.
     Raw,
+    /// Each `[input]` line is a passage (`text`, `context_tokens` C,
+    /// `scored_tokens` K). The passage's first C tokens are sent to
+    /// llama-server's `/completion` with a grammar that forces the next K
+    /// tokens to be the passage's own, and the capture is the logprobs at
+    /// each of the K positions (teacher forcing). llama-server only.
+    Forced,
 }
 
 impl LogprobsMode {
@@ -664,6 +670,7 @@ impl LogprobsMode {
         match self {
             LogprobsMode::Chat => "chat",
             LogprobsMode::Raw => "raw",
+            LogprobsMode::Forced => "forced",
         }
     }
 }
@@ -958,6 +965,26 @@ impl Config {
             && (logprobs.top_logprobs == 0 || logprobs.top_logprobs > 20)
         {
             anyhow::bail!("logprobs.top_logprobs must be between 1 and 20");
+        }
+
+        // A forced capture must send every passage of the corpus: the
+        // baseline and each quant are compared passage by passage, so a
+        // truncated or generated input would change the corpus between them.
+        if let Some(ref logprobs) = self.logprobs
+            && logprobs.mode == LogprobsMode::Forced
+        {
+            if input.sample_size.is_some() {
+                anyhow::bail!(
+                    "[input] sample_size cannot be used with [logprobs] mode = \"forced\": \
+                     every passage of the corpus is sent"
+                );
+            }
+            if input.is_synthetic() {
+                anyhow::bail!(
+                    "[logprobs] mode = \"forced\" requires an [input] file of passages, \
+                     not file = \"synthetic\""
+                );
+            }
         }
 
         if let Some(max_tokens) = self.endpoint.max_tokens

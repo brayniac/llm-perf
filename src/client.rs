@@ -413,6 +413,10 @@ pub struct Delta {
 /// Top log probability for a single token alternative
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopLogprob {
+    /// Token id. llama-server sends it (chat, `/completions` and
+    /// `/completion`); captures written before the field existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
     pub token: String,
     pub logprob: f64,
 }
@@ -420,10 +424,34 @@ pub struct TopLogprob {
 /// Log probability information for a single generated token
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenLogprob {
+    /// Token id. llama-server sends it (chat, `/completions` and
+    /// `/completion`); captures written before the field existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
     pub token: String,
     pub logprob: f64,
     #[serde(default)]
     pub top_logprobs: Vec<TopLogprob>,
+}
+
+/// A teacher-forced request to llama-server's native `/completion`: the
+/// context as token ids, and a grammar that allows exactly the scored tokens,
+/// so each of the `n_predict` generated tokens is the passage's own and its
+/// `top_logprobs` are the model's distribution at that position.
+///
+/// There is no `stream` field: the body sends no `stream` key, as slipway's
+/// `harness/kl-tf/capture.py` did, and llama-server b12977 then answers with
+/// one JSON object (fixture `qwen3.5-0.8b-q2_k/completion-forced.jsonl`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ForcedRequest {
+    pub prompt: Vec<u32>,
+    pub n_predict: u32,
+    pub temperature: f32,
+    pub n_probs: u8,
+    pub grammar: String,
+    /// `false`, so no prefix of an earlier passage is reused from the KV
+    /// cache and every passage's context is evaluated the same way.
+    pub cache_prompt: bool,
 }
 
 /// Log probability information for a choice in a streaming response
@@ -587,6 +615,38 @@ impl OpenAIClient {
     pub async fn completion(&self, request: CompletionRequest) -> Result<CompletionResponse> {
         let url = format!("{}/completions", self.base_url);
         self.post_with_retry(&url, &request).await
+    }
+
+    /// Non-streaming teacher-forced request to llama-server's native
+    /// `/completion` at the server root (not under `/v1`). Returns the parsed
+    /// JSON body; `logprobs::parse_forced_response` reads it. Uses the same
+    /// retry, timeout and error classification as [`Self::completion`].
+    /// llama-server only.
+    pub async fn completion_native(&self, request: &ForcedRequest) -> Result<serde_json::Value> {
+        let url = format!("{}/completion", self.server_root());
+        self.post_with_retry(&url, request).await
+    }
+
+    /// Token ids of `text` from llama-server's `/tokenize`, with the body
+    /// `{"content": text, "add_special": true}`: the body slipway's
+    /// `harness/kl-tf/capture.py` sent, so `parse_special` is left at the
+    /// server's default. `add_special` adds BOS when the model uses one.
+    /// llama-server only.
+    pub async fn tokenize_ids(&self, text: &str) -> Result<Vec<u32>> {
+        let url = format!("{}/tokenize", self.server_root());
+        let body = serde_json::json!({
+            "content": text,
+            "add_special": true,
+        });
+        let resp: TokenizeResponse = self.post_with_retry(&url, &body).await?;
+        resp.tokens
+            .iter()
+            .map(|t| {
+                t.as_u64()
+                    .and_then(|id| u32::try_from(id).ok())
+                    .ok_or_else(|| anyhow::anyhow!("/tokenize returned {t}, not a token id"))
+            })
+            .collect()
     }
 
     /// The server root: `base_url` without a trailing `/v1`. llama-server serves

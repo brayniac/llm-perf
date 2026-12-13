@@ -1,9 +1,11 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tokio::sync::mpsc;
 
-use crate::client::{CompletionRequest, CompletionResponse, OpenAIClient, TokenLogprob};
+use crate::client::{
+    CompletionRequest, CompletionResponse, ForcedRequest, OpenAIClient, TokenLogprob,
+};
 use crate::config::LogprobsMode;
 
 /// A record of logprobs for a single prompt/response pair
@@ -15,6 +17,18 @@ pub struct LogprobRecord {
     pub prompt: String,
     /// Token-level logprobs from the response
     pub tokens: Vec<TokenLogprob>,
+    /// Forced mode: the number of context tokens C sent as the prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
+    /// Forced mode: the number of scored (forced) tokens K.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scored_tokens: Option<u32>,
+    /// Forced mode: the K token ids the grammar forced, in order. `tokens[j].id`
+    /// equals `scored_ids[j]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scored_ids: Option<Vec<u32>>,
+    // `mode` stays the last field: slipway checks that a record line ends with
+    // it (`toml.rs` `RAW_RECORD_END`).
     /// How the prompt was sent. Records written before the field existed
     /// were all chat captures, so a missing field reads as `chat`.
     #[serde(default)]
@@ -75,6 +89,9 @@ pub async fn capture_prompt(
     top_logprobs: u8,
 ) -> Result<Capture> {
     let tokens = match mode {
+        LogprobsMode::Forced => {
+            anyhow::bail!("forced mode sends passages with capture_forced, not capture_prompt")
+        }
         LogprobsMode::Chat => {
             let request = client.create_request(prompt, max_tokens, Some(true), Some(top_logprobs));
             match client.chat_completion_stream(request).await {
@@ -101,8 +118,176 @@ pub async fn capture_prompt(
         prompt_index,
         prompt: prompt.to_string(),
         tokens,
+        context_tokens: None,
+        scored_tokens: None,
+        scored_ids: None,
         mode,
     }))
+}
+
+/// One line of a forced-mode corpus: a passage whose first `context_tokens`
+/// (C) tokens are sent as the prompt and whose next `scored_tokens` (K)
+/// tokens are forced and scored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForcedPassage {
+    pub text: String,
+    pub context_tokens: u32,
+    pub scored_tokens: u32,
+}
+
+/// Parse a forced-mode corpus (`[input] file`, one [`ForcedPassage`] per
+/// line) and check it before any request is sent. Blank lines are skipped.
+/// Refused: a line that does not parse (skipping it would change the corpus
+/// between baseline and quant), lines that disagree on C or K, K = 0, an
+/// empty corpus, and an `[endpoint] max_tokens` (`max_tokens`) other than K.
+pub fn load_forced_corpus(contents: &str, max_tokens: Option<u32>) -> Result<Vec<ForcedPassage>> {
+    let mut passages: Vec<ForcedPassage> = Vec::new();
+    for (line_num, line) in contents.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let passage: ForcedPassage = serde_json::from_str(line)
+            .map_err(|e| anyhow::anyhow!("corpus line {}: {e}", line_num + 1))?;
+        if let Some(first) = passages.first()
+            && (passage.context_tokens != first.context_tokens
+                || passage.scored_tokens != first.scored_tokens)
+        {
+            anyhow::bail!(
+                "corpus line {} has context_tokens = {}, scored_tokens = {}, but the first \
+                 passage has context_tokens = {}, scored_tokens = {}; every passage must \
+                 use the same C and K",
+                line_num + 1,
+                passage.context_tokens,
+                passage.scored_tokens,
+                first.context_tokens,
+                first.scored_tokens
+            );
+        }
+        passages.push(passage);
+    }
+    let Some(first) = passages.first() else {
+        anyhow::bail!("the forced-mode corpus has no passages");
+    };
+    if first.scored_tokens == 0 {
+        anyhow::bail!("scored_tokens must be at least 1");
+    }
+    if let Some(max_tokens) = max_tokens
+        && max_tokens != first.scored_tokens
+    {
+        anyhow::bail!(
+            "[endpoint] max_tokens = {max_tokens} but the corpus scores {} tokens per passage; \
+             forced mode generates exactly scored_tokens, so leave max_tokens unset or set it \
+             to {}",
+            first.scored_tokens,
+            first.scored_tokens
+        );
+    }
+    Ok(passages)
+}
+
+/// The grammar that allows exactly `scored`, in order: `root ::= <[s0]> <[s1]> ...`.
+/// llama-server's GBNF reads `<[id]>` as the token with that id.
+pub fn forced_grammar(scored: &[u32]) -> String {
+    let mut g = String::from("root ::=");
+    for id in scored {
+        g.push_str(&format!(" <[{id}]>"));
+    }
+    g
+}
+
+/// The `/completion` request that sends `context` and forces `scored`, with
+/// `top_n` alternatives per position. Greedy, and the prompt cache is off.
+pub fn forced_request(context: &[u32], scored: &[u32], top_n: u8) -> ForcedRequest {
+    ForcedRequest {
+        prompt: context.to_vec(),
+        n_predict: scored.len() as u32,
+        temperature: 0.0,
+        n_probs: top_n,
+        grammar: forced_grammar(scored),
+        cache_prompt: false,
+    }
+}
+
+/// The K entries of a forced `/completion` response, checked against the
+/// forced ids `scored`.
+///
+/// Reads `completion_probabilities`: one entry per generated token with `id`,
+/// `token`, `logprob` and `top_logprobs` (each with `id`, `token`, `logprob`),
+/// as llama-server b12977 returns it (fixture
+/// `qwen3.5-0.8b-q2_k/completion-forced.jsonl`). Fails unless there are
+/// exactly `scored.len()` entries and entry j's `id` is `scored[j]`. A forced
+/// token that ends mid-character gets no entry, so a passage with a
+/// multi-byte character split across tokens in its scored span fails here on
+/// the count.
+pub fn parse_forced_response(
+    resp: &serde_json::Value,
+    scored: &[u32],
+) -> Result<Vec<TokenLogprob>> {
+    let Some(probs) = resp.get("completion_probabilities") else {
+        let keys: Vec<&str> = resp
+            .as_object()
+            .map(|o| o.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        anyhow::bail!("/completion returned no `completion_probabilities` (keys: {keys:?})");
+    };
+    let entries: Vec<TokenLogprob> = serde_json::from_value(probs.clone())
+        .map_err(|e| anyhow::anyhow!("/completion completion_probabilities: {e}"))?;
+    if entries.len() != scored.len() {
+        anyhow::bail!(
+            "/completion returned {} entries for {} forced tokens; a forced token that ends \
+             inside a multi-byte character gets no entry",
+            entries.len(),
+            scored.len()
+        );
+    }
+    for (j, (entry, &want)) in entries.iter().zip(scored).enumerate() {
+        if entry.id != Some(want) {
+            let got = entry
+                .id
+                .map_or_else(|| "no id".to_string(), |id| format!("id {id}"));
+            anyhow::bail!("/completion entry at position {j} has {got}, expected forced id {want}");
+        }
+    }
+    Ok(entries)
+}
+
+/// Capture passage `prompt_index` in forced mode: tokenize its text, send the
+/// first C tokens with a grammar forcing the next K, and check that the
+/// response has one entry per forced token with the forced id. Every failure
+/// is an `Err`, including a request that fails after the client's retries:
+/// dropping a passage for one model would change the corpus between the
+/// baseline and the quant.
+pub async fn capture_forced(
+    client: &OpenAIClient,
+    prompt_index: usize,
+    passage: &ForcedPassage,
+    top_n: u8,
+) -> Result<LogprobRecord> {
+    let c = passage.context_tokens as usize;
+    let k = passage.scored_tokens as usize;
+    let ctx = || format!("passage {prompt_index}");
+    let ids = client.tokenize_ids(&passage.text).await.with_context(ctx)?;
+    if ids.len() < c + k {
+        anyhow::bail!(
+            "passage {prompt_index} has {} tokens, fewer than context_tokens + scored_tokens = {}",
+            ids.len(),
+            c + k
+        );
+    }
+    let scored = &ids[c..c + k];
+    let request = forced_request(&ids[..c], scored, top_n);
+    let resp = client.completion_native(&request).await.with_context(ctx)?;
+    let tokens = parse_forced_response(&resp, scored).with_context(ctx)?;
+    Ok(LogprobRecord {
+        prompt_index,
+        prompt: passage.text.clone(),
+        tokens,
+        context_tokens: Some(passage.context_tokens),
+        scored_tokens: Some(passage.scored_tokens),
+        scored_ids: Some(scored.to_vec()),
+        mode: LogprobsMode::Forced,
+    })
 }
 
 /// Token logprobs from a non-streamed `/completions` response.
