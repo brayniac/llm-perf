@@ -1155,4 +1155,33 @@ mod tests {
         std::fs::write(&chat, &lines).unwrap();
         assert_eq!(load_logprob_file(&chat).unwrap().len(), 1);
     }
+
+    /// Cross-check against slipway's `harness/kl-tf/klmath.py`
+    /// `position_kl`, run once by hand on the same 20-entry input
+    /// (`tests/fixtures/kl-divergence/klmath-crosscheck.json`, which records
+    /// the command and the Python version). Python's `sum()` is compensated
+    /// in CPython 3.12 and later and Rust adds in a plain loop, and the two
+    /// use different `log` and `exp`, so the results agree only to rounding.
+    #[test]
+    fn position_kl_agrees_with_klmath() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/kl-divergence/klmath-crosscheck.json"
+        ))
+        .unwrap();
+        let p: Vec<TopLogprob> = serde_json::from_value(fixture["p_top"].clone()).unwrap();
+        let q: Vec<TopLogprob> = serde_json::from_value(fixture["q_top"].clone()).unwrap();
+        assert_eq!((p.len(), q.len()), (20, 20));
+        let want = &fixture["expected"];
+        let r = compute_position_kl(&p, &q, KeyBy::Id).unwrap();
+        let close = |got: f64, want: f64| (got - want).abs() <= 1e-9 * want.abs() + 1e-15;
+        let want_kl = want["kl"].as_f64().unwrap();
+        let want_mass = want["censored_mass"].as_f64().unwrap();
+        assert!(close(r.kl, want_kl), "kl {} vs {want_kl}", r.kl);
+        assert!(
+            close(r.censored_mass, want_mass),
+            "censored_mass {} vs {want_mass}",
+            r.censored_mass
+        );
+        assert_eq!(r.censored, want["censored"].as_bool().unwrap());
+    }
 }
