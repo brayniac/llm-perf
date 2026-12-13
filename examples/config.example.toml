@@ -364,9 +364,10 @@ level = "info"
 # =============================================================================
 # Logprobs Configuration (Optional)
 # =============================================================================
-# Token-level log probabilities for each prompt in [input], for comparing
-# quantized models by KL divergence. Collect with `llm-perf logprobs <config>`,
-# which sends the prompts one at a time, then compare two captures with:
+# Token-level log probabilities for each line of [input] (a prompt, or in
+# forced mode a passage), for comparing quantized models by KL divergence.
+# Collect with `llm-perf logprobs <config>`, which sends the lines one at a
+# time, then compare two captures with:
 #   llm-perf kl-divergence baseline.jsonl candidate.jsonl
 #
 # mode sets how each prompt is sent:
@@ -386,15 +387,30 @@ level = "info"
 #     llama-server returns no logprobs when the next token ends inside a UTF-8
 #     character, such as one byte of an emoji; that prompt is skipped with a
 #     warning.
-# Every record carries `mode` ("chat" or "raw"). kl-divergence refuses to
-# compare captures made in different modes and reports the mode. Records
+#   "forced": teacher-forced capture, llama-server only. Each [input] line is a
+#     passage, not a prompt:
+#       {"text": "...", "context_tokens": C, "scored_tokens": K}
+#     Other fields are refused, every line must use the same C and K, and both
+#     must be at least 1. The passage is tokenized with /tokenize
+#     ({"content": text, "add_special": true}). Then /completion is sent with
+#     prompt = the first C token ids, n_predict = K, temperature 0,
+#     n_probs = top_logprobs, a grammar that allows only the next K token ids,
+#     and cache_prompt false. A forced token that ends in the middle of a
+#     multi-byte character gets no entry, so the passage fails on its entry
+#     count: use ASCII corpora. Any passage failure stops the capture with a
+#     non-zero exit. [input] sample_size and file = "synthetic" are refused, and
+#     [endpoint] max_tokens must be unset or equal to K.
+# Every record carries `mode` ("chat", "raw" or "forced"). kl-divergence refuses
+# to compare captures made in different modes and reports the mode. It matches
+# forced captures by token id and refuses a pair that does not score the same
+# tokens of the same passages with the same top-N. Records
 # without `mode`, written before llm-perf added the field, count as chat.
 #
 # [logprobs]
 # enabled = true
 # top_logprobs = 5       # Number of top token probabilities to capture (1-20)
 # output = "logprobs.jsonl"  # Path to write JSONL output
-# mode = "chat"          # "chat" or "raw"
+# mode = "chat"          # "chat", "raw" or "forced"
 
 # =============================================================================
 # Trace Replay Configuration (Optional)
