@@ -1,7 +1,7 @@
 //! `llm-perf kl-divergence --format json` run as a process on the captures in
 //! `tests/fixtures/kl-divergence/` (see its README): agreement with 0.1.22's
-//! reports, byte-for-byte golden reports, and the `per_prompt` contract
-//! slipway reads.
+//! reports, run-to-run byte identity and agreement with the golden reports,
+//! and the `per_prompt` contract slipway reads.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -49,8 +49,11 @@ those endpoints return entries of the same shape as `/chat/completions`.
   of it can differ from these files in the last bits. The test allows 1e-9
   relative plus 1e-15 absolute and requires `censored_mass_mean` to be the
   only added key.
-- `golden-{chat,raw,forced}.json`: the current report on each pair, compared
-  byte for byte. Regenerate with the current build's `llm-perf
+- `golden-{chat,raw,forced}.json`: the current report on each pair, written
+  on macOS arm64. The test requires three runs on one machine to be
+  byte-identical, and each report to match its golden within 1e-9 relative
+  plus 1e-15 absolute: `f64::ln` and `exp` use the platform libm, so other
+  platforms differ in the last bits. Regenerate with the current build's `llm-perf
   kl-divergence <mode>-baseline.jsonl <mode>-candidate.jsonl --format json
   --output golden-<mode>.json` after a deliberate change to the report.
 
