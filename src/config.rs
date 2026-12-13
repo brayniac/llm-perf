@@ -1577,4 +1577,78 @@ mod server_metrics_config_tests {
         assert_eq!(cfg.rezolus_bin.as_deref(), Some("/opt/rezolus"));
         cfg.validate().unwrap();
     }
+
+    fn forced_config(input_extra: &str) -> Config {
+        let toml = format!(
+            r#"
+[endpoint]
+base_url = "http://127.0.0.1:1/v1"
+
+[load]
+total_requests = 1
+
+[input]
+file = "corpus.jsonl"
+{input_extra}
+
+[output]
+
+[logprobs]
+enabled = true
+top_logprobs = 20
+output = "out.jsonl"
+mode = "forced"
+"#
+        );
+        toml::from_str(&toml).expect("toml parses")
+    }
+
+    #[test]
+    fn forced_mode_parses_and_names_itself() {
+        let config = forced_config("");
+        let lp = config.logprobs.as_ref().unwrap();
+        assert_eq!(lp.mode, LogprobsMode::Forced);
+        assert_eq!(lp.mode.as_str(), "forced");
+        assert_eq!(
+            serde_json::to_value(LogprobsMode::Forced).unwrap(),
+            serde_json::json!("forced")
+        );
+        config
+            .validate()
+            .expect("forced mode with a corpus file is valid");
+    }
+
+    #[test]
+    fn forced_mode_refuses_sample_size() {
+        let err = forced_config("sample_size = 10")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sample_size"), "{err}");
+        assert!(err.contains("forced"), "{err}");
+    }
+
+    #[test]
+    fn forced_mode_refuses_synthetic_input() {
+        let mut config = forced_config("");
+        config.input.as_mut().unwrap().file = "synthetic".into();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("synthetic"), "{err}");
+    }
+
+    #[test]
+    fn forced_mode_requires_input() {
+        let mut config = forced_config("");
+        config.input = None;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn raw_mode_keeps_sample_size() {
+        let mut config = forced_config("sample_size = 10");
+        config.logprobs.as_mut().unwrap().mode = LogprobsMode::Raw;
+        config
+            .validate()
+            .expect("sample_size is allowed outside forced mode");
+    }
 }

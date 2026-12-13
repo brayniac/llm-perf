@@ -556,6 +556,7 @@ mod tests {
         let (raw_hits, chat_hits) = match mode {
             LogprobsMode::Raw => (1, 0),
             LogprobsMode::Chat => (0, 1),
+            LogprobsMode::Forced => (0, 0),
         };
         let raw = server
             .mock("POST", "/v1/completions")
@@ -652,5 +653,369 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("prompt 7"), "{err:#}");
+    }
+
+    // Forced mode.
+
+    const FORCED_FIXTURE: &str =
+        include_str!("../tests/fixtures/llama-server/qwen3.5-0.8b-q2_k/completion-forced.jsonl");
+
+    /// The line of the forced fixture captured for `case`.
+    fn forced_case(case: &str) -> serde_json::Value {
+        FORCED_FIXTURE
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["case"] == case)
+            .unwrap_or_else(|| panic!("no fixture case {case}"))
+    }
+
+    /// The forced ids of the fixture's `case`, read from its `/tokenize`
+    /// response and the C and K of its forced request.
+    fn fixture_scored(tokenize_case: &str, forced_case_name: &str) -> Vec<u32> {
+        let ids: Vec<u32> =
+            serde_json::from_value(forced_case(tokenize_case)["response"]["tokens"].clone())
+                .unwrap();
+        let req = &forced_case(forced_case_name)["request"];
+        let c = req["prompt"].as_array().unwrap().len();
+        let k = req["n_predict"].as_u64().unwrap() as usize;
+        ids[c..c + k].to_vec()
+    }
+
+    #[test]
+    fn forced_request_body_is_exactly_the_experiments_body() {
+        let body =
+            serde_json::to_value(forced_request(&[11, 12, 13, 14], &[21, 22, 23], 20)).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "prompt": [11, 12, 13, 14],
+                "n_predict": 3,
+                "temperature": 0.0,
+                "n_probs": 20,
+                "grammar": "root ::= <[21]> <[22]> <[23]>",
+                "cache_prompt": false,
+            })
+        );
+    }
+
+    #[test]
+    fn forced_request_matches_the_fixture_request() {
+        // The fixture's request is the one slipway's capture.py sent. It
+        // writes `temperature` as the integer 0.
+        for (tok, forced) in [
+            ("ascii_tokenize", "ascii_forced"),
+            ("non_ascii_tokenize", "non_ascii_forced"),
+        ] {
+            let mut want = forced_case(forced)["request"].clone();
+            want["temperature"] = serde_json::json!(0.0);
+            let prompt: Vec<u32> = serde_json::from_value(want["prompt"].clone()).unwrap();
+            let got =
+                serde_json::to_value(forced_request(&prompt, &fixture_scored(tok, forced), 20))
+                    .unwrap();
+            assert_eq!(got, want, "{forced}");
+        }
+    }
+
+    #[test]
+    fn fixture_forced_response_parses_to_k_entries_with_ids() {
+        let scored = fixture_scored("ascii_tokenize", "ascii_forced");
+        assert_eq!(scored.len(), 8);
+        let entries =
+            parse_forced_response(&forced_case("ascii_forced")["response"], &scored).unwrap();
+        assert_eq!(entries.len(), 8);
+        let ids: Vec<Option<u32>> = entries.iter().map(|e| e.id).collect();
+        let want: Vec<Option<u32>> = scored.iter().copied().map(Some).collect();
+        assert_eq!(ids, want);
+        for e in &entries {
+            assert_eq!(e.top_logprobs.len(), 20);
+            assert!(e.top_logprobs.iter().all(|t| t.id.is_some()));
+        }
+        // Entry 0 is "phone", forced although it is not in the top 20.
+        assert_eq!(entries[0].token, "phone");
+        assert!(entries[0].top_logprobs.iter().all(|t| t.id != Some(4689)));
+    }
+
+    #[test]
+    fn forced_id_mismatch_fails_and_names_the_position() {
+        let mut scored = fixture_scored("ascii_tokenize", "ascii_forced");
+        scored[2] += 1;
+        let err = parse_forced_response(&forced_case("ascii_forced")["response"], &scored)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("position 2"), "{err}");
+        assert!(err.contains("id 41674"), "{err}");
+    }
+
+    #[test]
+    fn forced_token_ending_mid_character_fails_on_the_entry_count() {
+        // U+1D538 spans three tokens; the two that end mid-character get no
+        // entry, so the server returns 6 entries for K = 8.
+        let scored = fixture_scored("non_ascii_tokenize", "non_ascii_forced");
+        let err = parse_forced_response(&forced_case("non_ascii_forced")["response"], &scored)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("6 entries for 8 forced tokens"), "{err}");
+    }
+
+    #[test]
+    fn forced_response_without_completion_probabilities_fails() {
+        let err = parse_forced_response(&serde_json::json!({"content": "x"}), &[1])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("completion_probabilities"), "{err}");
+    }
+
+    fn passage(text: &str, c: u32, k: u32) -> ForcedPassage {
+        ForcedPassage {
+            text: text.to_string(),
+            context_tokens: c,
+            scored_tokens: k,
+        }
+    }
+
+    fn corpus_line(c: u32, k: u32) -> String {
+        serde_json::to_string(&passage("some text", c, k)).unwrap()
+    }
+
+    #[test]
+    fn corpus_with_lines_disagreeing_on_k_is_refused() {
+        let corpus = [corpus_line(128, 64), corpus_line(128, 32)].join("\n");
+        let err = load_forced_corpus(&corpus, None).unwrap_err().to_string();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("same C and K"), "{err}");
+    }
+
+    #[test]
+    fn corpus_with_lines_disagreeing_on_c_is_refused() {
+        let corpus = [corpus_line(128, 64), corpus_line(127, 64)].join("\n");
+        assert!(load_forced_corpus(&corpus, None).is_err());
+    }
+
+    #[test]
+    fn max_tokens_other_than_k_is_refused() {
+        let corpus = corpus_line(128, 64);
+        let err = load_forced_corpus(&corpus, Some(1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("max_tokens = 1"), "{err}");
+        assert!(load_forced_corpus(&corpus, Some(64)).is_ok());
+        assert!(load_forced_corpus(&corpus, None).is_ok());
+    }
+
+    #[test]
+    fn corpus_line_that_does_not_parse_is_refused() {
+        for bad in [
+            "not json",
+            r#"{"text":"t","context_tokens":1}"#,
+            r#"{"text":"t","context_tokens":1,"scored_tokens":1,"extra":0}"#,
+        ] {
+            let corpus = [corpus_line(1, 1), bad.to_string()].join("\n");
+            let err = load_forced_corpus(&corpus, None).unwrap_err().to_string();
+            assert!(err.contains("line 2"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn empty_corpus_is_refused() {
+        assert!(load_forced_corpus("\n\n", None).is_err());
+    }
+
+    #[test]
+    fn forced_record_ends_with_mode() {
+        let record = LogprobRecord {
+            prompt_index: 0,
+            prompt: "p".into(),
+            tokens: Vec::new(),
+            context_tokens: Some(2),
+            scored_tokens: Some(1),
+            scored_ids: Some(vec![5]),
+            mode: LogprobsMode::Forced,
+        };
+        let line = serde_json::to_string(&record).unwrap();
+        assert!(line.ends_with(r#","mode":"forced"}"#), "{line}");
+        assert!(
+            line.contains(r#""context_tokens":2,"scored_tokens":1,"scored_ids":[5]"#),
+            "{line}"
+        );
+        let back: LogprobRecord = serde_json::from_str(&line).unwrap();
+        assert_eq!(back.mode, LogprobsMode::Forced);
+        assert_eq!(back.scored_ids, Some(vec![5]));
+    }
+
+    #[test]
+    fn chat_record_omits_forced_fields_and_ends_with_mode() {
+        let line = r#"{"prompt_index":0,"prompt":"p","tokens":[],"mode":"chat"}"#;
+        let r: LogprobRecord = serde_json::from_str(line).unwrap();
+        assert_eq!(serde_json::to_string(&r).unwrap(), line);
+    }
+
+    /// Mocks llama-server's `/tokenize` (exact body) returning `ids`, and
+    /// `/completion` (exact body `completion_body`) returning
+    /// `completion_resp`, expected `completion_hits` times.
+    async fn mock_forced(
+        server: &mut mockito::ServerGuard,
+        text: &str,
+        ids: &[u32],
+        completion_body: serde_json::Value,
+        completion_resp: serde_json::Value,
+        completion_hits: usize,
+    ) -> (mockito::Mock, mockito::Mock) {
+        let tokenize = server
+            .mock("POST", "/tokenize")
+            .match_body(mockito::Matcher::Json(serde_json::json!({
+                "content": text,
+                "add_special": true,
+            })))
+            .with_body(serde_json::json!({ "tokens": ids }).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        let completion = server
+            .mock("POST", "/completion")
+            .match_body(mockito::Matcher::Json(completion_body))
+            .with_body(completion_resp.to_string())
+            .expect(completion_hits)
+            .create_async()
+            .await;
+        (tokenize, completion)
+    }
+
+    fn forced_entry(id: u32) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "token": format!("t{id}"), "bytes": [116], "logprob": -0.5,
+            "top_logprobs": [
+                {"id": id, "token": format!("t{id}"), "bytes": [116], "logprob": -0.5},
+                {"id": 999, "token": "z", "bytes": [122], "logprob": -1.5},
+            ],
+        })
+    }
+
+    #[tokio::test]
+    async fn forced_capture_sends_the_exact_bodies_and_records_the_passage() {
+        let mut server = mockito::Server::new_async().await;
+        let (tokenize, completion) = mock_forced(
+            &mut server,
+            "a passage",
+            &[11, 12, 13, 14, 21, 22, 23, 30],
+            serde_json::json!({
+                "prompt": [11, 12, 13, 14],
+                "n_predict": 3,
+                "temperature": 0.0,
+                "n_probs": 20,
+                "grammar": "root ::= <[21]> <[22]> <[23]>",
+                "cache_prompt": false,
+            }),
+            serde_json::json!({
+                "content": "x",
+                "completion_probabilities": [forced_entry(21), forced_entry(22), forced_entry(23)],
+            }),
+            1,
+        )
+        .await;
+        let client = mock_client(&server);
+        let record = capture_forced(&client, 3, &passage("a passage", 4, 3), 20)
+            .await
+            .unwrap();
+        tokenize.assert_async().await;
+        completion.assert_async().await;
+        assert_eq!(record.prompt_index, 3);
+        assert_eq!(record.prompt, "a passage");
+        assert_eq!(record.mode, LogprobsMode::Forced);
+        assert_eq!(record.context_tokens, Some(4));
+        assert_eq!(record.scored_tokens, Some(3));
+        assert_eq!(record.scored_ids, Some(vec![21, 22, 23]));
+        let ids: Vec<Option<u32>> = record.tokens.iter().map(|t| t.id).collect();
+        assert_eq!(ids, [Some(21), Some(22), Some(23)]);
+        assert_eq!(record.tokens[1].top_logprobs[1].id, Some(999));
+        let line = serde_json::to_string(&record).unwrap();
+        assert!(line.ends_with(r#","mode":"forced"}"#), "{line}");
+    }
+
+    #[tokio::test]
+    async fn forced_capture_of_the_fixture_passage() {
+        // The fixture's tokenize and forced responses, served for the
+        // fixture's passage: the request llm-perf sends must equal the one
+        // recorded (apart from `temperature` written as 0.0).
+        let tok = forced_case("ascii_tokenize");
+        let forced = forced_case("ascii_forced");
+        let text = tok["request"]["content"].as_str().unwrap();
+        let ids: Vec<u32> = serde_json::from_value(tok["response"]["tokens"].clone()).unwrap();
+        let mut want = forced["request"].clone();
+        want["temperature"] = serde_json::json!(0.0);
+        let mut server = mockito::Server::new_async().await;
+        let (tokenize, completion) =
+            mock_forced(&mut server, text, &ids, want, forced["response"].clone(), 1).await;
+        let client = mock_client(&server);
+        let record = capture_forced(&client, 0, &passage(text, 21, 8), 20)
+            .await
+            .unwrap();
+        tokenize.assert_async().await;
+        completion.assert_async().await;
+        assert_eq!(record.tokens.len(), 8);
+        assert_eq!(record.scored_ids.as_deref(), Some(&ids[21..29]));
+    }
+
+    #[tokio::test]
+    async fn forced_passage_shorter_than_c_plus_k_fails_before_completion() {
+        let mut server = mockito::Server::new_async().await;
+        let (tokenize, completion) = mock_forced(
+            &mut server,
+            "short",
+            &[1, 2, 3, 4, 5],
+            serde_json::json!({}),
+            serde_json::json!({}),
+            0,
+        )
+        .await;
+        let client = mock_client(&server);
+        let err = capture_forced(&client, 9, &passage("short", 4, 3), 20)
+            .await
+            .unwrap_err()
+            .to_string();
+        tokenize.assert_async().await;
+        completion.assert_async().await;
+        assert!(err.contains("passage 9 has 5 tokens"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn forced_capture_id_mismatch_is_an_error() {
+        let mut server = mockito::Server::new_async().await;
+        let (_tokenize, completion) = mock_forced(
+            &mut server,
+            "p",
+            &[1, 2, 21, 22, 23],
+            serde_json::json!({
+                "prompt": [1, 2],
+                "n_predict": 3,
+                "temperature": 0.0,
+                "n_probs": 5,
+                "grammar": "root ::= <[21]> <[22]> <[23]>",
+                "cache_prompt": false,
+            }),
+            serde_json::json!({
+                "completion_probabilities": [forced_entry(21), forced_entry(22), forced_entry(24)],
+            }),
+            1,
+        )
+        .await;
+        let client = mock_client(&server);
+        let err = capture_forced(&client, 1, &passage("p", 2, 3), 5)
+            .await
+            .unwrap_err();
+        completion.assert_async().await;
+        let msg = format!("{err:#}");
+        assert!(msg.contains("passage 1"), "{msg}");
+        assert!(msg.contains("position 2"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn capture_prompt_refuses_forced_mode() {
+        let server = mockito::Server::new_async().await;
+        let client = mock_client(&server);
+        assert!(
+            capture_prompt(&client, LogprobsMode::Forced, 0, "p", None, 5)
+                .await
+                .is_err()
+        );
     }
 }
