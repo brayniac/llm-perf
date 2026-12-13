@@ -216,7 +216,7 @@ llama-server; it has been run against build b12977.
 base_url = "http://127.0.0.1:8080/v1"
 
 [load]
-total_requests = 1           # required by config validation; logprobs ignores it
+total_requests = 1           # validation needs total_requests or duration_seconds; logprobs ignores it
 
 [input]
 file = "corpus.jsonl"
@@ -302,8 +302,9 @@ and a pair of forced captures is refused when:
 - the two captures have different top-N;
 - a record lacks `context_tokens`, `scored_tokens` or `scored_ids`, or a
   `top_logprobs` entry has no `id`;
-- a line does not parse. In a chat or raw capture such a line is skipped with a
-  warning.
+- a line does not parse. In a chat or raw capture such a line is skipped
+  silently: `kl-divergence` prints no warning, a skipped candidate line shows
+  only in `num_prompts_skipped`, and a skipped baseline line shows nowhere.
 
 A baseline entry that is not in the candidate's top-N is censored: the report
 uses the candidate's smallest returned probability for it.
@@ -314,8 +315,8 @@ also carry `context_tokens`, `scored_tokens` and `top_n`.
 
 With `--format json`, the report has `per_prompt`, a list with one object per
 compared record: `prompt_index`, `mean_kl`, `max_kl` and `num_positions`. These
-keys are part of the output contract: slipway reads them to compute confidence
-intervals. The default console format omits `per_prompt`, including from the
+keys are part of the output contract: slipway's KL adapter is being extended to
+read them to compute confidence intervals. The default console format omits `per_prompt`, including from the
 file `--output` writes.
 
 ### Trace replay

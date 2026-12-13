@@ -364,9 +364,10 @@ level = "info"
 # =============================================================================
 # Logprobs Configuration (Optional)
 # =============================================================================
-# Token-level log probabilities for each prompt in [input], for comparing
-# quantized models by KL divergence. Collect with `llm-perf logprobs <config>`,
-# which sends the prompts one at a time, then compare two captures with:
+# Token-level log probabilities for each line of [input] (a prompt, or in
+# forced mode a passage), for comparing quantized models by KL divergence.
+# Collect with `llm-perf logprobs <config>`, which sends the lines one at a
+# time, then compare two captures with:
 #   llm-perf kl-divergence baseline.jsonl candidate.jsonl
 #
 # mode sets how each prompt is sent:
