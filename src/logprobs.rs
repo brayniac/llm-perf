@@ -139,8 +139,8 @@ pub struct ForcedPassage {
 /// Parse a forced-mode corpus (`[input] file`, one [`ForcedPassage`] per
 /// line) and check it before any request is sent. Blank lines are skipped.
 /// Refused: a line that does not parse (skipping it would change the corpus
-/// between baseline and quant), lines that disagree on C or K, K = 0, an
-/// empty corpus, and an `[endpoint] max_tokens` (`max_tokens`) other than K.
+/// between baseline and quant), lines that disagree on C or K, C = 0, K = 0,
+/// an empty corpus, and an `[endpoint] max_tokens` (`max_tokens`) other than K.
 pub fn load_forced_corpus(contents: &str, max_tokens: Option<u32>) -> Result<Vec<ForcedPassage>> {
     let mut passages: Vec<ForcedPassage> = Vec::new();
     for (line_num, line) in contents.lines().enumerate() {
@@ -169,6 +169,13 @@ pub fn load_forced_corpus(contents: &str, max_tokens: Option<u32>) -> Result<Vec
     let Some(first) = passages.first() else {
         anyhow::bail!("the forced-mode corpus has no passages");
     };
+    if first.context_tokens == 0 {
+        // With no context the request's prompt is empty. llama-server's
+        // `/completions` returns `logprobs: null` for an empty prompt (fixture
+        // `completions-logprobs.jsonl`, case `empty_prompt`); `/completion`
+        // with an empty prompt was not captured.
+        anyhow::bail!("context_tokens must be at least 1");
+    }
     if first.scored_tokens == 0 {
         anyhow::bail!("scored_tokens must be at least 1");
     }
@@ -358,10 +365,17 @@ impl LogprobWriter {
     }
 }
 
-/// Load logprob records from a JSONL file
+/// Load logprob records from a JSONL file.
+///
+/// A line that does not parse is skipped with a warning in a chat or raw
+/// capture. In a forced capture it is an error: a dropped passage would make
+/// the baseline and the candidate cover different corpora. A file is treated
+/// as forced when any record in it parses with `mode` `forced`, or when the
+/// line that fails is a JSON object whose `mode` is `"forced"`.
 pub fn load_logprob_file(path: &Path) -> Result<Vec<LogprobRecord>> {
     let contents = std::fs::read_to_string(path)?;
     let mut records = Vec::new();
+    let mut unparsed: Vec<(usize, String, bool)> = Vec::new();
 
     for (line_num, line) in contents.lines().enumerate() {
         if line.trim().is_empty() {
@@ -369,17 +383,32 @@ pub fn load_logprob_file(path: &Path) -> Result<Vec<LogprobRecord>> {
         }
         match serde_json::from_str::<LogprobRecord>(line) {
             Ok(record) => records.push(record),
-            Err(e) => {
-                log::warn!(
-                    "Failed to parse logprob record at line {}: {}",
-                    line_num + 1,
-                    e
-                );
-            }
+            Err(e) => unparsed.push((line_num + 1, e.to_string(), line_declares_forced(line))),
         }
     }
 
+    let forced = records.iter().any(|r| r.mode == LogprobsMode::Forced)
+        || unparsed.iter().any(|(_, _, f)| *f);
+    if forced && let Some((line, e, _)) = unparsed.first() {
+        anyhow::bail!(
+            "{} line {line}: {e}; a forced capture must parse in full, since a skipped \
+             passage would change the corpus",
+            path.display()
+        );
+    }
+    for (line, e, _) in &unparsed {
+        log::warn!("Failed to parse logprob record at line {line}: {e}");
+    }
+
     Ok(records)
+}
+
+/// True when `line` is a JSON object with `"mode": "forced"`.
+fn line_declares_forced(line: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| v.get("mode")?.as_str().map(|m| m == "forced"))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -813,6 +842,15 @@ mod tests {
             let err = load_forced_corpus(&corpus, None).unwrap_err().to_string();
             assert!(err.contains("line 2"), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn corpus_with_zero_context_tokens_is_refused() {
+        let err = load_forced_corpus(&corpus_line(0, 64), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("context_tokens must be at least 1"), "{err}");
+        assert!(load_forced_corpus(&corpus_line(1, 64), None).is_ok());
     }
 
     #[test]
