@@ -1109,6 +1109,39 @@ mod tests {
     }
 
     #[test]
+    fn forced_pair_with_a_token_count_other_than_k_is_refused() {
+        // C, K and scored_ids agree; the candidate holds one entry fewer
+        // than K. It must be refused, never compared over min(len).
+        let mut c = forced(0, &[1, 2, 3]);
+        c.tokens.pop();
+        let err = forced_err(&[forced(0, &[1, 2, 3])], &[c]);
+        assert!(
+            err.contains("candidate passage 0 has 2 token entries for scored_tokens = 3"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn forced_report_keys_by_id() {
+        // compute_kl_report must choose id keys for forced records: ids
+        // 78449 and 220 both decode to " ". By id the position KL is
+        // 0.2 ln(5/3) (forced_mode_keeps_two_ids_with_the_same_string_apart);
+        // by string the two entries merge and it differs by more than 0.01.
+        let rec = |a: f64, b: f64| {
+            let mut r = forced(0, &[78449]);
+            r.tokens[0].token = " ".to_string();
+            r.tokens[0].top_logprobs = vec![top(" ", Some(78449), a), top(" ", Some(220), b)];
+            r
+        };
+        let rep = compute_kl_report(&[rec(0.5, 0.3)], &[rec(0.3, 0.5)], true).unwrap();
+        assert_eq!(rep.num_positions_compared, 1);
+        assert!(
+            (rep.aggregate.mean - 0.10216512475319814).abs() < 1e-12,
+            "{rep:?}"
+        );
+    }
+
+    #[test]
     fn forced_pair_with_different_c_is_refused() {
         let mut c = forced(0, &[1, 2]);
         c.context_tokens = Some(5);
@@ -1149,6 +1182,24 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("a forced capture must parse in full"), "{err}");
+
+        // A line truncated mid-write is not JSON, so only the other records
+        // show the file is forced.
+        let mut lines = std::fs::read_to_string(&good).unwrap();
+        lines.push_str("\n{\"prompt_index\":1,\"mo\n");
+        let truncated = dir.path().join("truncated.jsonl");
+        std::fs::write(&truncated, &lines).unwrap();
+        let err = load_logprob_file(&truncated).unwrap_err().to_string();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("a forced capture must parse in full"), "{err}");
+
+        // A file whose only forced line fails to parse: the line itself
+        // declares the mode.
+        let only_bad = dir.path().join("only-bad.jsonl");
+        std::fs::write(&only_bad, "{\"prompt_index\":1,\"mode\":\"forced\"}\n").unwrap();
+        let err = load_logprob_file(&only_bad).unwrap_err().to_string();
+        assert!(err.contains("line 1"), "{err}");
         assert!(err.contains("a forced capture must parse in full"), "{err}");
 
         // The same bad line in a chat capture is skipped with a warning.
