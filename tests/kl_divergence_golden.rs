@@ -83,14 +83,24 @@ fn chat_and_raw_reports_agree_with_0_1_22() {
 }
 
 #[test]
-fn reports_match_the_golden_files_byte_for_byte() {
+fn reports_are_byte_identical_across_runs_and_match_the_golden_files() {
     // Each run is a new process with new HashMap seeds; the sums iterate in
-    // slice order, so the bytes do not depend on them.
+    // slice order, so the bytes do not depend on them and three runs on one
+    // machine are byte-identical. Across platforms they are not: `f64::ln`
+    // and `exp` call the platform libm, and macOS and glibc differ in the
+    // last bits. The golden files (written on macOS arm64) are therefore
+    // compared with the same tolerance as the 0.1.22 comparison.
     for mode in ["chat", "raw", "forced"] {
-        let want = golden(&format!("golden-{mode}.json"));
-        for run in 0..3 {
-            assert_eq!(report(mode), want, "{mode}, run {run}");
+        let first = report(mode);
+        for run in 1..3 {
+            assert_eq!(report(mode), first, "{mode}, run {run}");
         }
+        let want: serde_json::Value =
+            serde_json::from_str(&golden(&format!("golden-{mode}.json"))).unwrap();
+        let got: serde_json::Value = serde_json::from_str(&first).unwrap();
+        let mut diffs = Vec::new();
+        diff(mode, &want, &got, &mut diffs);
+        assert!(diffs.is_empty(), "{mode}: {diffs:#?}");
     }
 }
 
