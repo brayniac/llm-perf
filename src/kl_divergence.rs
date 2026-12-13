@@ -40,6 +40,20 @@ pub struct KlReport {
     pub num_positions_censored: usize,
     /// `num_positions_censored / num_positions_compared`, for convenience.
     pub censored_fraction: f64,
+    /// Mean over positions of the censored mass: the summed baseline
+    /// probability of baseline top-N entries missing from the candidate's
+    /// top-N. Zero at an uncensored position.
+    pub censored_mass_mean: f64,
+    /// Forced mode: the number of context tokens C every passage was sent with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
+    /// Forced mode: the number of scored tokens K per passage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scored_tokens: Option<u32>,
+    /// Forced mode: the largest number of `top_logprobs` entries at any
+    /// position, equal in the two captures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_n: Option<usize>,
     pub aggregate: AggregateStats,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_prompt: Option<Vec<PromptKl>>,
@@ -140,12 +154,140 @@ fn check_same_mode(
     Ok(())
 }
 
+/// The C, K and top-N a pair of forced captures shares, once
+/// [`check_forced_pair`] has passed.
+struct ForcedShape {
+    context_tokens: u32,
+    scored_tokens: u32,
+    top_n: usize,
+}
+
+/// Refuse a pair of forced captures that do not score the same tokens: a
+/// passage missing from either side or present twice, C or K that differ or
+/// are missing, `scored_ids` that differ at any position, a record whose
+/// token count is not K, or a different top-N. Forced mode never compares
+/// the first `min(len)` positions, as chat and raw mode do.
+fn check_forced_pair(
+    baseline: &[LogprobRecord],
+    candidate: &[LogprobRecord],
+) -> Result<ForcedShape> {
+    fn index<'a>(
+        records: &'a [LogprobRecord],
+        side: &str,
+    ) -> Result<HashMap<usize, &'a LogprobRecord>> {
+        let mut map = HashMap::new();
+        for r in records {
+            if map.insert(r.prompt_index, r).is_some() {
+                anyhow::bail!(
+                    "{side} has passage {} more than once; a forced capture has one record \
+                     per passage",
+                    r.prompt_index
+                );
+            }
+        }
+        Ok(map)
+    }
+    let b_map = index(baseline, "baseline")?;
+    let c_map = index(candidate, "candidate")?;
+    for (side, have, other) in [("candidate", &b_map, &c_map), ("baseline", &c_map, &b_map)] {
+        let mut missing: Vec<usize> = have
+            .keys()
+            .filter(|i| !other.contains_key(i))
+            .copied()
+            .collect();
+        missing.sort_unstable();
+        if let Some(first) = missing.first() {
+            anyhow::bail!(
+                "the {side} has no record for passage {first} ({} passage(s) missing); \
+                 forced captures must cover the same passages",
+                missing.len()
+            );
+        }
+    }
+
+    let shape = |r: &LogprobRecord, side: &str| -> Result<(u32, u32)> {
+        match (r.context_tokens, r.scored_tokens) {
+            (Some(c), Some(k)) => Ok((c, k)),
+            _ => anyhow::bail!(
+                "{side} passage {} is a forced record without context_tokens and \
+                 scored_tokens",
+                r.prompt_index
+            ),
+        }
+    };
+    let Some(first) = baseline.first() else {
+        anyhow::bail!("the baseline has no records");
+    };
+    let (c0, k0) = shape(first, "baseline")?;
+    let mut top_n = [0usize; 2];
+    for (b, c) in baseline.iter().map(|b| (b, c_map[&b.prompt_index])) {
+        let i = b.prompt_index;
+        for (side, r) in [("baseline", b), ("candidate", c)] {
+            let (rc, rk) = shape(r, side)?;
+            if (rc, rk) != (c0, k0) {
+                anyhow::bail!(
+                    "{side} passage {i} has context_tokens = {rc}, scored_tokens = {rk}; \
+                     baseline passage {} has context_tokens = {c0}, scored_tokens = {k0}",
+                    first.prompt_index
+                );
+            }
+            if r.tokens.len() != k0 as usize {
+                anyhow::bail!(
+                    "{side} passage {i} has {} token entries for scored_tokens = {k0}",
+                    r.tokens.len()
+                );
+            }
+        }
+        match (&b.scored_ids, &c.scored_ids) {
+            (Some(bs), Some(cs)) => {
+                if let Some(j) = (0..bs.len().max(cs.len())).find(|&j| bs.get(j) != cs.get(j)) {
+                    anyhow::bail!(
+                        "passage {i}: scored_ids differ at position {j} (baseline {:?}, \
+                         candidate {:?}); the two captures scored different tokens",
+                        bs.get(j),
+                        cs.get(j)
+                    );
+                }
+            }
+            _ => anyhow::bail!("passage {i} is a forced record without scored_ids"),
+        }
+        for (n, r) in top_n.iter_mut().zip([b, c]) {
+            let m = r.tokens.iter().map(|t| t.top_logprobs.len()).max();
+            *n = (*n).max(m.unwrap_or(0));
+        }
+    }
+    if top_n[0] != top_n[1] {
+        anyhow::bail!(
+            "the baseline has top-{} logprobs and the candidate top-{}; capture both with \
+             the same top_logprobs",
+            top_n[0],
+            top_n[1]
+        );
+    }
+    Ok(ForcedShape {
+        context_tokens: c0,
+        scored_tokens: k0,
+        top_n: top_n[0],
+    })
+}
+
 /// Compute KL divergence report comparing baseline and candidate logprob records
 fn compute_kl_report(
     baseline: &[LogprobRecord],
     candidate: &[LogprobRecord],
     include_per_prompt: bool,
 ) -> Result<KlReport> {
+    // `run_kl_divergence` has checked that every record has this mode.
+    let mode = baseline.first().map(|r| r.mode).unwrap_or_default();
+    let forced = match mode {
+        LogprobsMode::Forced => Some(check_forced_pair(baseline, candidate)?),
+        LogprobsMode::Chat | LogprobsMode::Raw => None,
+    };
+    let key = match mode {
+        LogprobsMode::Forced => KeyBy::Id,
+        LogprobsMode::Chat | LogprobsMode::Raw => KeyBy::Token,
+    };
+
     // Index candidate records by prompt_index for matching
     let candidate_map: HashMap<usize, &LogprobRecord> =
         candidate.iter().map(|r| (r.prompt_index, r)).collect();
@@ -153,6 +295,7 @@ fn compute_kl_report(
     let mut all_kl_values: Vec<f64> = Vec::new();
 
     let mut censored_positions: usize = 0;
+    let mut censored_mass_sum: f64 = 0.0;
     let mut per_prompt_results: Vec<PromptKl> = Vec::new();
     let mut skipped = 0;
 
@@ -166,6 +309,7 @@ fn compute_kl_report(
             continue;
         };
 
+        // In forced mode `check_forced_pair` has made the lengths equal.
         let num_positions = base_record.tokens.len().min(cand_record.tokens.len());
         if num_positions == 0 {
             skipped += 1;
@@ -188,10 +332,17 @@ fn compute_kl_report(
             let base_token = &base_record.tokens[pos];
             let cand_token = &cand_record.tokens[pos];
 
-            let r = compute_position_kl(&base_token.top_logprobs, &cand_token.top_logprobs);
+            let r = compute_position_kl(&base_token.top_logprobs, &cand_token.top_logprobs, key)
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "prompt_index {} position {pos}: {e}",
+                        base_record.prompt_index
+                    )
+                })?;
             if r.censored {
                 censored_positions += 1;
             }
+            censored_mass_sum += r.censored_mass;
             prompt_kl_values.push(r.kl);
             all_kl_values.push(r.kl);
         }
@@ -216,20 +367,20 @@ fn compute_kl_report(
         anyhow::bail!("No matching prompt pairs found between baseline and candidate");
     }
 
+    let num_positions = all_kl_values.len();
     let aggregate = compute_aggregate_stats(&mut all_kl_values);
 
     Ok(KlReport {
-        // `run_kl_divergence` has checked that every record has this mode.
-        mode: baseline.first().map(|r| r.mode).unwrap_or_default(),
+        mode,
         num_prompts_compared: baseline.len() - skipped,
-        num_positions_compared: all_kl_values.len(),
+        num_positions_compared: num_positions,
         num_prompts_skipped: skipped,
         num_positions_censored: censored_positions,
-        censored_fraction: if all_kl_values.is_empty() {
-            0.0
-        } else {
-            censored_positions as f64 / all_kl_values.len() as f64
-        },
+        censored_fraction: censored_positions as f64 / num_positions as f64,
+        censored_mass_mean: censored_mass_sum / num_positions as f64,
+        context_tokens: forced.as_ref().map(|f| f.context_tokens),
+        scored_tokens: forced.as_ref().map(|f| f.scored_tokens),
+        top_n: forced.as_ref().map(|f| f.top_n),
         aggregate,
         per_prompt: if include_per_prompt {
             Some(per_prompt_results)
@@ -246,12 +397,87 @@ struct PositionKlResult {
     /// True when at least one token in P fell outside Q's top-N, so its
     /// probability was bounded rather than observed.
     censored: bool,
+    /// The summed P probability of the entries that fell outside Q's top-N.
+    censored_mass: f64,
+}
+
+/// How [`compute_position_kl`] matches a P entry with a Q entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyBy {
+    /// By token id; every entry must have one. Forced mode: two ids with the
+    /// same piece text stay apart.
+    Id,
+    /// By token string. Chat and raw mode, whose stored baselines have no ids.
+    Token,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Key<'a> {
+    Id(u32),
+    Token(&'a str),
+}
+
+/// One side of a position: each entry's key and probability in slice
+/// (response) order, whether the entry is the last one with its key, and a
+/// lookup from key to the last entry's probability.
+struct Side<'a> {
+    entries: Vec<(Key<'a>, f64, bool)>,
+    lookup: HashMap<Key<'a>, f64>,
+}
+
+impl<'a> Side<'a> {
+    fn new(top: &'a [crate::client::TopLogprob], key: KeyBy, side: &str) -> Result<Self> {
+        let mut keys = Vec::with_capacity(top.len());
+        for t in top {
+            keys.push(match key {
+                KeyBy::Token => Key::Token(t.token.as_str()),
+                KeyBy::Id => match t.id {
+                    Some(id) => Key::Id(id),
+                    None => anyhow::bail!(
+                        "{side} top_logprobs entry {:?} has no id; forced mode matches by id",
+                        t.token
+                    ),
+                },
+            });
+        }
+        // Built by insertion, so a repeated key maps to its last value, as
+        // 0.1.22's `collect()` into a `HashMap` did.
+        let mut lookup = HashMap::with_capacity(top.len());
+        let mut last = HashMap::with_capacity(top.len());
+        for (i, (k, t)) in keys.iter().zip(top).enumerate() {
+            lookup.insert(*k, t.logprob.exp());
+            last.insert(*k, i);
+        }
+        let entries = keys
+            .iter()
+            .zip(top)
+            .enumerate()
+            .map(|(i, (k, t))| (*k, t.logprob.exp(), last[k] == i))
+            .collect();
+        Ok(Self { entries, lookup })
+    }
+
+    /// Entries in slice order, skipping an entry whose key appears again
+    /// later in the slice, so each key counts once with its last value.
+    fn live(&self) -> impl Iterator<Item = (Key<'a>, f64)> + '_ {
+        self.entries
+            .iter()
+            .filter(|(_, _, is_last)| *is_last)
+            .map(|(k, p, _)| (*k, *p))
+    }
 }
 
 /// Compute KL(P || Q) for a single token position using top_logprobs
 ///
 /// Converts logprobs to probability distributions and adds a remainder bucket
-/// for tokens outside the top-N.
+/// for tokens outside the top-N. Entries are matched by `key`: token id in
+/// forced mode (a missing id is an error), token string in chat and raw mode.
+///
+/// The sums, Q's floor and the KL loop iterate `p_top` and `q_top` in slice
+/// order, so the result is the same on every run. A key that appears more
+/// than once in a slice counts once, with its last value. A chat or raw top-k
+/// list can repeat a token string (byte-fallback pieces, or partial UTF-8
+/// replaced by U+FFFD).
 ///
 /// A token present in P but missing from Q's top-N is *censored*, not absent:
 /// all we know is that its probability is below the smallest one Q did return.
@@ -261,42 +487,43 @@ struct PositionKlResult {
 /// below anything the window could contain. So substitute Q's own smallest
 /// returned probability instead, which makes each censored term a defensible
 /// *lower bound* on the true contribution. `censored` reports when this
-/// happened, since the aggregate alone cannot express how much of it is bounded
-/// rather than measured. See issue #173.
+/// happened, and `censored_mass` how much P probability it covered, since the
+/// aggregate alone cannot express how much of it is bounded rather than
+/// measured. See issue #173.
 fn compute_position_kl(
     p_top: &[crate::client::TopLogprob],
     q_top: &[crate::client::TopLogprob],
-) -> PositionKlResult {
+    key: KeyBy,
+) -> Result<PositionKlResult> {
     if p_top.is_empty() {
-        return PositionKlResult {
+        return Ok(PositionKlResult {
             kl: 0.0,
             censored: false,
-        };
+            censored_mass: 0.0,
+        });
     }
 
-    // Build probability distributions from logprobs
-    let p_dist: HashMap<&str, f64> = p_top
-        .iter()
-        .map(|t| (t.token.as_str(), t.logprob.exp()))
-        .collect();
-
-    let q_dist: HashMap<&str, f64> = q_top
-        .iter()
-        .map(|t| (t.token.as_str(), t.logprob.exp()))
-        .collect();
+    let p = Side::new(p_top, key, "baseline")?;
+    let q = Side::new(q_top, key, "candidate")?;
 
     // Compute remainder probabilities for tokens outside top-N
-    let p_sum: f64 = p_dist.values().sum();
-    let q_sum: f64 = q_dist.values().sum();
+    let mut p_sum = 0.0;
+    for (_, prob) in p.live() {
+        p_sum += prob;
+    }
+    let mut q_sum = 0.0;
+    for (_, prob) in q.live() {
+        q_sum += prob;
+    }
     let p_remainder = (1.0 - p_sum).max(0.0);
     let q_remainder = (1.0 - q_sum).max(0.0);
 
     // Ceiling for a token Q didn't return: it cannot be more likely than the
     // least likely token Q *did* return. Falls back to EPSILON only when Q is
     // empty, where there is no window to bound against.
-    let q_floor = q_dist
-        .values()
-        .copied()
+    let q_floor = q
+        .live()
+        .map(|(_, prob)| prob)
         .fold(f64::INFINITY, f64::min)
         .min(1.0);
     let q_floor = if q_floor.is_finite() {
@@ -308,15 +535,17 @@ fn compute_position_kl(
     // KL(P || Q) = Σ P(t) × ln(P(t) / Q(t))
     let mut kl = 0.0;
     let mut censored = false;
+    let mut censored_mass = 0.0;
 
-    for (token, &p_prob) in &p_dist {
+    for (token, p_prob) in p.live() {
         if p_prob <= 0.0 {
             continue;
         }
-        let q_prob = match q_dist.get(token).copied() {
+        let q_prob = match q.lookup.get(&token).copied() {
             Some(q) => q,
             None => {
                 censored = true;
+                censored_mass += p_prob;
                 q_floor
             }
         };
@@ -330,10 +559,11 @@ fn compute_position_kl(
         kl += p_remainder * (p_remainder / q_rem).ln();
     }
 
-    PositionKlResult {
+    Ok(PositionKlResult {
         kl: kl.max(0.0), // KL divergence is non-negative
         censored,
-    }
+        censored_mass,
+    })
 }
 
 /// Compute aggregate statistics from a vector of values
@@ -443,7 +673,7 @@ mod tests {
             make_top_logprob("world", -2.0),
             make_top_logprob("foo", -3.0),
         ];
-        let kl = compute_position_kl(&top, &top).kl;
+        let kl = compute_position_kl(&top, &top, KeyBy::Token).unwrap().kl;
         assert!(
             kl < 1e-6,
             "KL of identical distributions should be ~0, got {}",
@@ -461,7 +691,7 @@ mod tests {
             make_top_logprob("hello", -1.0), // ~0.368
             make_top_logprob("world", -1.5), // ~0.223
         ];
-        let kl = compute_position_kl(&p, &q).kl;
+        let kl = compute_position_kl(&p, &q, KeyBy::Token).unwrap().kl;
         assert!(kl > 0.0, "KL of different distributions should be positive");
     }
 
@@ -477,7 +707,7 @@ mod tests {
             make_top_logprob("other", -0.1),
             make_top_logprob("things", -3.0), // "hello" and "world" both missing
         ];
-        let r = compute_position_kl(&p, &q);
+        let r = compute_position_kl(&p, &q, KeyBy::Token).unwrap();
         assert!(r.kl > 0.0, "Missing token should increase KL");
         assert!(r.censored, "a token outside Q's top-N is censored");
     }
@@ -492,7 +722,7 @@ mod tests {
             make_top_logprob("beta", -1.0),
             make_top_logprob("gamma", -6.0), // floor ~0.00248
         ];
-        let r = compute_position_kl(&p, &q);
+        let r = compute_position_kl(&p, &q, KeyBy::Token).unwrap();
         assert!(r.censored);
 
         let epsilon_ceiling = (1.0f64 / 1e-10).ln(); // 23.0259
@@ -512,7 +742,7 @@ mod tests {
             make_top_logprob("hello", -0.1),
             make_top_logprob("world", -2.0),
         ];
-        let r = compute_position_kl(&top, &top);
+        let r = compute_position_kl(&top, &top, KeyBy::Token).unwrap();
         assert!(!r.censored, "every P token was present in Q");
         assert!(r.kl < 1e-6);
     }
@@ -554,7 +784,9 @@ mod tests {
 
     #[test]
     fn test_empty_p() {
-        let kl = compute_position_kl(&[], &[make_top_logprob("a", -1.0)]).kl;
+        let kl = compute_position_kl(&[], &[make_top_logprob("a", -1.0)], KeyBy::Token)
+            .unwrap()
+            .kl;
         assert_eq!(kl, 0.0);
     }
 
@@ -694,5 +926,316 @@ mod tests {
             err.contains("mixes raw and chat records (prompt_index 1)"),
             "{err}"
         );
+    }
+
+    fn top(token: &str, id: Option<u32>, prob: f64) -> TopLogprob {
+        TopLogprob {
+            id,
+            token: token.to_string(),
+            logprob: prob.ln(),
+        }
+    }
+
+    #[test]
+    fn forced_mode_keeps_two_ids_with_the_same_string_apart() {
+        // ids 78449 and 220 both decode to " " (fixture
+        // `completion-forced.jsonl`, case `non_ascii_forced`).
+        let p = vec![top(" ", Some(78449), 0.5), top(" ", Some(220), 0.3)];
+        let q = vec![top(" ", Some(78449), 0.3), top(" ", Some(220), 0.5)];
+        // By id: 0.5 ln(0.5/0.3) + 0.3 ln(0.3/0.5) + 0.2 ln(0.2/0.2)
+        //      = 0.2 ln(5/3) = 0.10216512475319814.
+        let by_id = compute_position_kl(&p, &q, KeyBy::Id).unwrap();
+        assert!((by_id.kl - 0.10216512475319814).abs() < 1e-12, "{by_id:?}");
+        assert!(!by_id.censored);
+        // By string the two entries merge into one " " per side (last value
+        // wins: P 0.3, Q 0.5), which gives 0.3 ln(0.3/0.5) + 0.7 ln(0.7/0.5).
+        let by_token = compute_position_kl(&p, &q, KeyBy::Token).unwrap();
+        assert!((by_token.kl - by_id.kl).abs() > 0.01, "{by_token:?}");
+    }
+
+    #[test]
+    fn forced_mode_refuses_an_entry_without_id() {
+        let p = vec![top("a", Some(1), 0.5)];
+        let q = vec![top("a", None, 0.5)];
+        let err = compute_position_kl(&p, &q, KeyBy::Id)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("candidate top_logprobs entry \"a\" has no id"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn repeated_token_string_counts_once_with_its_last_value() {
+        // P = [b 0.05, a 0.30, x 0.10, b 0.20], Q = [b 0.01, a 0.40, b 0.25, c 0.05].
+        // Each repeated key counts once with its last value, as 0.1.22's
+        // HashMap built by collect() kept it:
+        //   P: a 0.30, x 0.10, b 0.20; sum 0.60, p_rem 0.40
+        //   Q: a 0.40, b 0.25, c 0.05; sum 0.70, q_rem 0.30, q_floor 0.05
+        //   x is missing from Q, so it is censored and scored at q_floor.
+        //   KL = 0.3 ln(0.3/0.4) + 0.1 ln(0.1/0.05) + 0.2 ln(0.2/0.25)
+        //      + 0.4 ln(0.4/0.3) = 0.053454215038330685
+        // Counting the earlier copies instead changes it at each site:
+        //   P sum: p_rem 0.35;  Q sum: q_rem 0.29;
+        //   q_floor: 0.01 (Q's earlier b is its smallest value);
+        //   KL loop: adds 0.05 ln(0.05/0.25).
+        let p = vec![
+            top("b", None, 0.05),
+            top("a", None, 0.30),
+            top("x", None, 0.10),
+            top("b", None, 0.20),
+        ];
+        let q = vec![
+            top("b", None, 0.01),
+            top("a", None, 0.40),
+            top("b", None, 0.25),
+            top("c", None, 0.05),
+        ];
+        let r = compute_position_kl(&p, &q, KeyBy::Token).unwrap();
+        assert!((r.kl - 0.053454215038330685).abs() < 1e-12, "got {}", r.kl);
+        assert!(r.censored);
+        assert!((r.censored_mass - 0.10).abs() < 1e-12, "{r:?}");
+    }
+
+    #[test]
+    fn censored_mass_on_two_positions() {
+        // Position 0: P [a 0.5, b 0.3], Q [a 0.6, c 0.2]; b is censored: 0.3.
+        // Position 1: P [a 0.7, b 0.1, d 0.05], Q [e 0.5, f 0.3]; every P
+        // entry is censored: 0.85. Mean over the two positions: 0.575.
+        let p0 = vec![top("a", None, 0.5), top("b", None, 0.3)];
+        let q0 = vec![top("a", None, 0.6), top("c", None, 0.2)];
+        let p1 = vec![
+            top("a", None, 0.7),
+            top("b", None, 0.1),
+            top("d", None, 0.05),
+        ];
+        let q1 = vec![top("e", None, 0.5), top("f", None, 0.3)];
+        let r0 = compute_position_kl(&p0, &q0, KeyBy::Token).unwrap();
+        let r1 = compute_position_kl(&p1, &q1, KeyBy::Token).unwrap();
+        assert!((r0.censored_mass - 0.3).abs() < 1e-12, "{r0:?}");
+        assert!((r1.censored_mass - 0.85).abs() < 1e-12, "{r1:?}");
+
+        let tok = |tops: Vec<TopLogprob>| TokenLogprob {
+            id: None,
+            token: "t".into(),
+            logprob: -0.1,
+            top_logprobs: tops,
+        };
+        let rec = |a: Vec<TopLogprob>, b: Vec<TopLogprob>| LogprobRecord {
+            prompt_index: 0,
+            prompt: String::new(),
+            tokens: vec![tok(a), tok(b)],
+            context_tokens: None,
+            scored_tokens: None,
+            scored_ids: None,
+            mode: LogprobsMode::Chat,
+        };
+        let rep = compute_kl_report(&[rec(p0, p1)], &[rec(q0, q1)], false).unwrap();
+        assert!((rep.censored_mass_mean - 0.575).abs() < 1e-12, "{rep:?}");
+        assert_eq!(rep.num_positions_censored, 2);
+    }
+
+    /// A forced record for passage `i` scoring `ids`, with C = 4 and one
+    /// top-2 entry per position.
+    fn forced(i: usize, ids: &[u32]) -> LogprobRecord {
+        LogprobRecord {
+            prompt_index: i,
+            prompt: String::new(),
+            tokens: ids
+                .iter()
+                .map(|&id| TokenLogprob {
+                    id: Some(id),
+                    token: format!("t{id}"),
+                    logprob: -0.5,
+                    top_logprobs: vec![
+                        top(&format!("t{id}"), Some(id), 0.6),
+                        top("same", Some(id + 1000), 0.2),
+                    ],
+                })
+                .collect(),
+            context_tokens: Some(4),
+            scored_tokens: Some(ids.len() as u32),
+            scored_ids: Some(ids.to_vec()),
+            mode: LogprobsMode::Forced,
+        }
+    }
+
+    fn forced_err(b: &[LogprobRecord], c: &[LogprobRecord]) -> String {
+        compute_kl_report(b, c, true).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn forced_pair_reports_c_k_and_top_n() {
+        let b = [forced(0, &[1, 2, 3]), forced(1, &[4, 5, 6])];
+        let rep = compute_kl_report(&b, &b, true).unwrap();
+        assert_eq!(rep.mode, LogprobsMode::Forced);
+        assert_eq!(rep.context_tokens, Some(4));
+        assert_eq!(rep.scored_tokens, Some(3));
+        assert_eq!(rep.top_n, Some(2));
+        assert_eq!(rep.num_positions_compared, 6);
+        assert!(rep.aggregate.max < 1e-12);
+    }
+
+    #[test]
+    fn forced_pair_with_different_scored_ids_is_refused() {
+        let err = forced_err(&[forced(0, &[1, 2, 3])], &[forced(0, &[1, 2, 9])]);
+        assert!(
+            err.contains("passage 0: scored_ids differ at position 2"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn forced_pair_with_a_missing_passage_is_refused() {
+        let two = [forced(0, &[1, 2]), forced(1, &[3, 4])];
+        let one = [forced(0, &[1, 2])];
+        let err = forced_err(&two, &one);
+        assert!(
+            err.contains("the candidate has no record for passage 1"),
+            "{err}"
+        );
+        let err = forced_err(&one, &two);
+        assert!(
+            err.contains("the baseline has no record for passage 1"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn forced_pair_with_different_k_is_refused() {
+        let err = forced_err(&[forced(0, &[1, 2, 3])], &[forced(0, &[1, 2])]);
+        assert!(err.contains("scored_tokens = 2"), "{err}");
+    }
+
+    #[test]
+    fn forced_pair_with_a_token_count_other_than_k_is_refused() {
+        // C, K and scored_ids agree; the candidate holds one entry fewer
+        // than K. It must be refused, never compared over min(len).
+        let mut c = forced(0, &[1, 2, 3]);
+        c.tokens.pop();
+        let err = forced_err(&[forced(0, &[1, 2, 3])], &[c]);
+        assert!(
+            err.contains("candidate passage 0 has 2 token entries for scored_tokens = 3"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn forced_report_keys_by_id() {
+        // compute_kl_report must choose id keys for forced records: ids
+        // 78449 and 220 both decode to " ". By id the position KL is
+        // 0.2 ln(5/3) (forced_mode_keeps_two_ids_with_the_same_string_apart);
+        // by string the two entries merge and it differs by more than 0.01.
+        let rec = |a: f64, b: f64| {
+            let mut r = forced(0, &[78449]);
+            r.tokens[0].token = " ".to_string();
+            r.tokens[0].top_logprobs = vec![top(" ", Some(78449), a), top(" ", Some(220), b)];
+            r
+        };
+        let rep = compute_kl_report(&[rec(0.5, 0.3)], &[rec(0.3, 0.5)], true).unwrap();
+        assert_eq!(rep.num_positions_compared, 1);
+        assert!(
+            (rep.aggregate.mean - 0.10216512475319814).abs() < 1e-12,
+            "{rep:?}"
+        );
+    }
+
+    #[test]
+    fn forced_pair_with_different_c_is_refused() {
+        let mut c = forced(0, &[1, 2]);
+        c.context_tokens = Some(5);
+        let err = forced_err(&[forced(0, &[1, 2])], &[c]);
+        assert!(err.contains("context_tokens = 5"), "{err}");
+    }
+
+    #[test]
+    fn forced_pair_with_a_repeated_passage_is_refused() {
+        let err = forced_err(&[forced(0, &[1]), forced(0, &[1])], &[forced(0, &[1])]);
+        assert!(
+            err.contains("baseline has passage 0 more than once"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn forced_pair_with_different_top_n_is_refused() {
+        let mut c = forced(0, &[1, 2]);
+        c.tokens[1].top_logprobs.pop();
+        c.tokens[0].top_logprobs.push(top("extra", Some(77), 0.01));
+        let err = forced_err(&[forced(0, &[1, 2])], &[c]);
+        assert!(
+            err.contains("top-2 logprobs and the candidate top-3"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn forced_capture_with_a_line_that_does_not_parse_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = write_capture(dir.path(), "good.jsonl", &[forced(0, &[1])]);
+        let mut lines = std::fs::read_to_string(&good).unwrap();
+        lines.push_str("\n{\"prompt_index\":1,\"mode\":\"forced\"}\n");
+        let bad = dir.path().join("bad.jsonl");
+        std::fs::write(&bad, &lines).unwrap();
+        let err = run_kl_divergence(&good, &bad, "json", None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("a forced capture must parse in full"), "{err}");
+
+        // A line truncated mid-write is not JSON, so only the other records
+        // show the file is forced.
+        let mut lines = std::fs::read_to_string(&good).unwrap();
+        lines.push_str("\n{\"prompt_index\":1,\"mo\n");
+        let truncated = dir.path().join("truncated.jsonl");
+        std::fs::write(&truncated, &lines).unwrap();
+        let err = load_logprob_file(&truncated).unwrap_err().to_string();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("a forced capture must parse in full"), "{err}");
+
+        // A file whose only forced line fails to parse: the line itself
+        // declares the mode.
+        let only_bad = dir.path().join("only-bad.jsonl");
+        std::fs::write(&only_bad, "{\"prompt_index\":1,\"mode\":\"forced\"}\n").unwrap();
+        let err = load_logprob_file(&only_bad).unwrap_err().to_string();
+        assert!(err.contains("line 1"), "{err}");
+        assert!(err.contains("a forced capture must parse in full"), "{err}");
+
+        // The same bad line in a chat capture is skipped with a warning.
+        let chat = write_capture(dir.path(), "chat.jsonl", &[record(0, LogprobsMode::Chat)]);
+        let mut lines = std::fs::read_to_string(&chat).unwrap();
+        lines.push_str("\nnot json\n");
+        std::fs::write(&chat, &lines).unwrap();
+        assert_eq!(load_logprob_file(&chat).unwrap().len(), 1);
+    }
+
+    /// Cross-check against slipway's `harness/kl-tf/klmath.py`
+    /// `position_kl`, run once by hand on the same 20-entry input
+    /// (`tests/fixtures/kl-divergence/klmath-crosscheck.json`, which records
+    /// the command and the Python version). Python's `sum()` is compensated
+    /// in CPython 3.12 and later and Rust adds in a plain loop, and the two
+    /// use different `log` and `exp`, so the results agree only to rounding.
+    #[test]
+    fn position_kl_agrees_with_klmath() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/kl-divergence/klmath-crosscheck.json"
+        ))
+        .unwrap();
+        let p: Vec<TopLogprob> = serde_json::from_value(fixture["p_top"].clone()).unwrap();
+        let q: Vec<TopLogprob> = serde_json::from_value(fixture["q_top"].clone()).unwrap();
+        assert_eq!((p.len(), q.len()), (20, 20));
+        let want = &fixture["expected"];
+        let r = compute_position_kl(&p, &q, KeyBy::Id).unwrap();
+        let close = |got: f64, want: f64| (got - want).abs() <= 1e-9 * want.abs() + 1e-15;
+        let want_kl = want["kl"].as_f64().unwrap();
+        let want_mass = want["censored_mass"].as_f64().unwrap();
+        assert!(close(r.kl, want_kl), "kl {} vs {want_kl}", r.kl);
+        assert!(
+            close(r.censored_mass, want_mass),
+            "censored_mass {} vs {want_mass}",
+            r.censored_mass
+        );
+        assert_eq!(r.censored, want["censored"].as_bool().unwrap());
     }
 }

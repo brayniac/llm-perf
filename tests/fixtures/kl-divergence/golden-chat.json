@@ -1,0 +1,37 @@
+{
+  "mode": "chat",
+  "num_prompts_compared": 3,
+  "num_positions_compared": 8,
+  "num_prompts_skipped": 1,
+  "num_positions_censored": 7,
+  "censored_fraction": 0.875,
+  "censored_mass_mean": 0.033352651364315714,
+  "aggregate": {
+    "mean": 0.06148174042342243,
+    "median": 0.05187201330117178,
+    "std_dev": 0.048932490184342446,
+    "p95": 0.18167837295000605,
+    "p99": 0.18167837295000605,
+    "max": 0.18167837295000605
+  },
+  "per_prompt": [
+    {
+      "prompt_index": 0,
+      "mean_kl": 0.06104857693237544,
+      "max_kl": 0.06104857693237544,
+      "num_positions": 1
+    },
+    {
+      "prompt_index": 1,
+      "mean_kl": 0.059789596246545396,
+      "max_kl": 0.18167837295000605,
+      "num_positions": 6
+    },
+    {
+      "prompt_index": 2,
+      "mean_kl": 0.07206776897573158,
+      "max_kl": 0.07206776897573158,
+      "num_positions": 1
+    }
+  ]
+}
