@@ -9,25 +9,27 @@
 ignore = [
     # libsqlite3-sys 0.38.2 bundles SQLite 3.53.2 (RUSTSEC-2026-0459 /
     # CVE-2026-119375, patched in libsqlite3-sys 0.39.0). Not a lock update:
-    # the only path to 0.39 is rusqlite 0.41, and rusqlite is reached only
-    # through dendro 0.5.1, which metriken-exposition 0.23.2,
-    # metriken-recorder 0.3.1 and metriken-storage 0.3.2 all require as
-    # ^0.5.0. dendro only takes rusqlite 0.41 from 0.7.1 up, so clearing this
-    # needs the metriken stack raised (exposition >= 0.28.0, recorder >=
-    # 0.14.0, storage >= 0.13.2, model 0.3), which renames
-    # metriken_storage::convert::{MsgpackToParquet, ParquetOptions,
-    # ParquetHistogramType} to a different API (MsgpackToArchive). That is a
-    # migration of its own, not a dependency update; tracked as SLIPWAY-83,
-    # which removes this entry.
+    # the chain is libsqlite3-sys 0.38.2 <- rusqlite 0.40.2 <- dendro 0.5.1,
+    # which metriken-exposition 0.23.2, metriken-recorder 0.3.1 and
+    # metriken-storage 0.3.2 all require as ^0.5.0, and no dendro 0.5.x takes
+    # rusqlite 0.41. dendro 0.7.0 (and the 0.3.5 backport) require rusqlite
+    # ^0.41; metriken-exposition 0.27.0, metriken-recorder 0.10.0 and
+    # metriken-storage 0.9.0 are the first to reach dendro ^0.7.0. Those
+    # releases rename metriken_storage::convert::{MsgpackToParquet,
+    # ParquetOptions, ParquetHistogramType} to a different API
+    # (MsgpackToArchive), so clearing this is a migration, not a dependency
+    # update. Tracked as SLIPWAY-83, which removes this entry.
     "RUSTSEC-2026-0459",
 
     # number_prefix 0.4.0 is unmaintained (RUSTSEC-2025-0119) with no patched
-    # release; it arrives through the tokenizers/hf-hub tokenizer stack and has
-    # no replacement on that path.
+    # release. It arrives through indicatif 0.17.11 <- hf-hub 0.4.3. hf-hub
+    # 0.5 moves to indicatif ^0.18, which drops it, but that is a Cargo.toml
+    # requirement change, not a lock update.
     "RUSTSEC-2025-0119",
 
     # paste 1.0.15 is unmaintained (RUSTSEC-2024-0436) with no patched
-    # release; it arrives through tokenizers and rmp, both of which pull it
-    # themselves.
+    # release. tokenizers 0.20.4 depends on it directly; its other paths
+    # (macro_rules_attribute 0.2.2, rmp 0.8.14) go away in their next
+    # releases, but tokenizers keeps it.
     "RUSTSEC-2024-0436",
 ]
