@@ -363,6 +363,21 @@ async fn check_token_counting_available(
     Ok(())
 }
 
+/// Stop strings sent with each request. In completion mode a base model
+/// continuing the few-shot prompt writes the next question after its answer.
+/// Chat mode sends none: "Question:" can occur in a reasoning model's thinking
+/// ("Analyze the Question:"), where it would end the reply before the answer.
+fn stop_strings(mode: PromptMode) -> Vec<String> {
+    match mode {
+        PromptMode::Chat => Vec::new(),
+        PromptMode::Completion => question_stop(),
+    }
+}
+
+fn question_stop() -> Vec<String> {
+    vec!["Question:".to_string()]
+}
+
 /// Settings that change what a question's result means. Saved as
 /// `run_config.json` in the output directory; resuming into a directory whose
 /// saved settings differ is refused, because the old and new results would be
@@ -379,6 +394,10 @@ struct RunConfig {
     frequency_penalty: f32,
     presence_penalty: f32,
     system_prompt: String,
+    /// `stop_strings` of the run's mode. A file without this field is from a
+    /// release that sent "Question:" in both modes.
+    #[serde(default = "question_stop")]
+    stop: Vec<String>,
 }
 
 impl RunConfig {
@@ -395,6 +414,7 @@ impl RunConfig {
             frequency_penalty: inf.frequency_penalty,
             presence_penalty: inf.presence_penalty,
             system_prompt: inf.system_prompt.clone(),
+            stop: stop_strings(inf.mode),
         }
     }
 
@@ -414,6 +434,7 @@ impl RunConfig {
             ("top_p", self.top_p.to_string()),
             ("frequency_penalty", self.frequency_penalty.to_string()),
             ("presence_penalty", self.presence_penalty.to_string()),
+            ("stop", format!("{:?}", self.stop)),
         ]
     }
 
@@ -819,6 +840,8 @@ pub async fn run_evaluation(
                 };
                 let cot_examples = &cot_examples[..shots];
 
+                let stop = Some(stop_strings(mode)).filter(|s| !s.is_empty());
+
                 // Send the request in the configured mode. Both arms yield the
                 // generated text, the server's token usage, and the prompt as it
                 // would be logged.
@@ -838,12 +861,7 @@ pub async fn run_evaluation(
                             top_p: Some(top_p),
                             frequency_penalty: Some(frequency_penalty),
                             presence_penalty: Some(presence_penalty),
-                            // No stop string: a chat reply ends at the end of
-                            // the assistant turn, and "Question:" can occur
-                            // in a reasoning model's thinking ("Analyze the
-                            // Question:"), where it would end the reply
-                            // before the answer.
-                            stop: None,
+                            stop,
                             stream: Some(false),
                             stream_options: None,
                             logprobs: None,
@@ -883,9 +901,7 @@ pub async fn run_evaluation(
                             top_p: Some(top_p),
                             frequency_penalty: Some(frequency_penalty),
                             presence_penalty: Some(presence_penalty),
-                            // A base model continuing the 5-shot prompt
-                            // writes the next question after its answer.
-                            stop: Some(vec!["Question:".to_string()]),
+                            stop,
                             stream: Some(false),
                             logprobs: None,
                         };
@@ -1161,6 +1177,7 @@ mod tests {
                 "mode: saved chat, now completion",
                 "max_context_tokens: saved unset, now 2048",
                 "temperature: saved 0, now 0.5",
+                "stop: saved [], now [\"Question:\"]",
                 "system_prompt: text differs",
             ]
         );
@@ -1551,6 +1568,51 @@ mod tests {
             assert!(msg.contains("mode: saved completion, now chat"), "{msg}");
             assert!(msg.contains("fresh output directory"), "{msg}");
             chat.assert_async().await;
+        }
+
+        /// Remove `stop` from the saved settings, as in a file written by a
+        /// release that does not record it.
+        fn drop_saved_stop(dir: &Path) {
+            let path = dir.join(RUN_CONFIG_FILE);
+            let mut saved: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            saved.as_object_mut().unwrap().remove("stop").unwrap();
+            std::fs::write(&path, saved.to_string()).unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn chat_results_saved_without_stop_are_refused() {
+            let mut server = Server::new_async().await;
+            let dir = tempfile::tempdir().unwrap();
+            let chat = mock_any(&mut server, "/v1/chat/completions", 2).await;
+            let config = config(&server, "chat", None);
+            run(&config, dir.path()).await.unwrap();
+            drop_saved_stop(dir.path());
+
+            let err = run(&config, dir.path())
+                .await
+                .err()
+                .expect("chat results from a run that sent a stop string must be refused");
+
+            let msg = err.to_string();
+            assert!(msg.contains("stop: saved [\"Question:\"], now []"), "{msg}");
+            chat.assert_async().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn completion_results_saved_without_stop_are_resumed() {
+            let mut server = Server::new_async().await;
+            let dir = tempfile::tempdir().unwrap();
+            let gen_calls = mock_any(&mut server, "/v1/completions", 2).await;
+            let config = config(&server, "completion", None);
+            run(&config, dir.path()).await.unwrap();
+            drop_saved_stop(dir.path());
+
+            let result = run(&config, dir.path()).await.unwrap();
+
+            // Both questions come from the saved results, so no new request.
+            gen_calls.assert_async().await;
+            assert_eq!(result.category_stats[CATEGORY].correct, 2);
         }
 
         #[tokio::test(flavor = "multi_thread")]

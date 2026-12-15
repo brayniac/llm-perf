@@ -6,7 +6,8 @@ All notable changes to this project will be documented in this file.
 
 ### Bug Fixes
 
-- `mmlu-pro` in `chat` mode sent `stop: ["Question:"]` on every `/v1/chat/completions` request (in every release with `mmlu-pro` through v0.1.24). A reasoning model can emit `"Question:"` inside its thinking (for example as a heading such as `"Analyze the Question:"`), causing the server to end the reply before any answer; on Qwen3.5-9B with thinking on, 674 of 1,203 replies came back empty and unscored. Chat requests now send no `stop` string, since a chat reply ends at the end of the assistant turn; `completion` mode keeps `stop: ["Question:"]` because a base model continuing the 5-shot prompt writes the next question after its answer.
+- `mmlu-pro` in chat mode scored reasoning models too low, in v0.1.6 to v0.1.24. Each chat request carried `stop: ["Question:"]`, so the server ended the reply when the model wrote "Question:" in its thinking (for example the heading "Analyze the Question:"), before any answer. An empty reply counts as wrong, under `extraction failures`. On Qwen3.5-9B with thinking on, 674 of 1,203 replies came back empty. Chat requests now send no stop string; completion mode still sends it. For a model whose replies contained "Question:", chat scores from earlier releases are not comparable with new ones. (brayniac/llm-perf#12)
+- `mmlu-pro` records the stop strings in `run_config.json`, as `stop`, so a chat rerun over results saved by v0.1.19 to v0.1.24 stops with an error instead of keeping their empty replies; move or delete `eval_results/` and run again. v0.1.18 and earlier wrote no `run_config.json`, and their results are still resumed with a warning, so delete those too. Completion results from earlier releases still resume. (brayniac/llm-perf#12)
 
 ## [0.1.24] - 2026-12-13
 
