@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.1.25] - 2026-12-15
+
 ### Bug Fixes
 
 - `mmlu-pro` in chat mode scored reasoning models too low, in v0.1.6 to v0.1.24. Each chat request carried `stop: ["Question:"]`, so the server ended the reply when the model wrote "Question:" in its thinking (for example the heading "Analyze the Question:"), before any answer. An empty reply counts as wrong, under `extraction failures`. On Qwen3.5-9B with thinking on, 674 of 1,203 replies came back empty. Chat requests now send no stop string; completion mode still sends it. For a model whose replies contained "Question:", chat scores from earlier releases are not comparable with new ones. (brayniac/llm-perf#12)
