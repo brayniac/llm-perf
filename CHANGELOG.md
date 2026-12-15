@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Bug Fixes
+
+- `mmlu-pro` in `chat` mode sent `stop: ["Question:"]` on every `/v1/chat/completions` request (in every release with `mmlu-pro` through v0.1.24). A reasoning model can emit `"Question:"` inside its thinking (for example as a heading such as `"Analyze the Question:"`), causing the server to end the reply before any answer; on Qwen3.5-9B with thinking on, 674 of 1,203 replies came back empty and unscored. Chat requests now send no `stop` string, since a chat reply ends at the end of the assistant turn; `completion` mode keeps `stop: ["Question:"]` because a base model continuing the 5-shot prompt writes the next question after its answer.
+
 ## [0.1.24] - 2026-12-13
 
 ### Features
