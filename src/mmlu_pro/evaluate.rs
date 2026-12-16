@@ -13,7 +13,7 @@ use crate::client::{
 
 use super::config::{Config, PromptMode};
 use super::dataset::Question;
-use super::extract::extract_answer;
+use super::extract::{answer_text, extract_answer};
 use super::fit::{ShotFit, fit_shots};
 use super::prompt::{build_completion_prompt, build_messages};
 
@@ -40,6 +40,33 @@ pub struct QuestionResult {
     /// request was sent. Counted in the accuracy denominator.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skipped: bool,
+    /// Server-reported `finish_reason` for the reply (e.g. `"stop"`,
+    /// `"length"`). `None` when omitted by the server, for skipped questions,
+    /// and in result files written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+    /// Thinking text returned in `message.reasoning_content` (chat mode with a
+    /// reasoning parser). `None` when absent or empty, in completion mode, for
+    /// skipped questions, and in result files written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    /// Server-reported completion tokens for this reply. `None` for skipped
+    /// questions and in result files written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens: Option<u32>,
+}
+
+impl QuestionResult {
+    /// Whether the server ended this reply because it hit the token cap.
+    pub fn is_truncated(&self) -> bool {
+        self.finish_reason.as_deref() == Some("length")
+    }
+
+    /// Whether the reply ended with no answer text after stripping thinking
+    /// tags.
+    pub fn has_no_answer(&self) -> bool {
+        answer_text(&self.response).is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +85,14 @@ pub struct CategoryStats {
     pub skipped: u32,
     /// Number of questions that received a response, by shot count.
     pub shots_used: BTreeMap<usize, u32>,
+    /// Replies that ended with `finish_reason == "length"`.
+    pub truncated: u32,
+    /// Replies that were both truncated (`finish_reason == "length"`) and
+    /// correct. Subtracted from `correct` when computing accuracy among
+    /// non-truncated replies.
+    pub truncated_correct: u32,
+    /// Replies that ended with no answer text after stripping thinking tags.
+    pub no_answer: u32,
 }
 
 impl CategoryStats {
@@ -67,16 +102,60 @@ impl CategoryStats {
         self.correct + self.wrong + self.errors + self.skipped
     }
 
-    /// Count a saved, answered result (used when resuming from a result
-    /// file). Skipped results are dropped before this and re-evaluated.
-    fn record_saved(&mut self, r: &QuestionResult) {
-        match &r.pred {
-            Some(pred) if pred == &r.answer => self.correct += 1,
-            Some(_) => self.wrong += 1,
+    /// Questions that received a reply from the server (excludes request errors
+    /// and skipped questions).
+    pub fn replies(&self) -> u32 {
+        self.correct + self.wrong
+    }
+
+    /// Replies that did not end with `finish_reason == "length"`.
+    pub fn non_truncated_replies(&self) -> u32 {
+        self.replies().saturating_sub(self.truncated)
+    }
+
+    /// Correct replies that did not end with `finish_reason == "length"`.
+    pub fn non_truncated_correct(&self) -> u32 {
+        self.correct.saturating_sub(self.truncated_correct)
+    }
+
+    /// Accuracy percentage (0..=100) among replies that were not truncated, or
+    /// `None` when there were no non-truncated replies.
+    pub fn non_truncated_accuracy(&self) -> Option<f64> {
+        let n = self.non_truncated_replies();
+        if n > 0 {
+            Some(self.non_truncated_correct() as f64 / n as f64 * 100.0)
+        } else {
+            None
+        }
+    }
+
+    /// Count a non-skipped reply (used both for live replies and when resuming
+    /// from a result file). Skipped results are dropped before this and
+    /// re-evaluated.
+    fn record_reply(&mut self, r: &QuestionResult) {
+        let is_correct = match &r.pred {
+            Some(pred) if pred == &r.answer => {
+                self.correct += 1;
+                true
+            }
+            Some(_) => {
+                self.wrong += 1;
+                false
+            }
             None => {
                 self.wrong += 1;
                 self.extraction_failures += 1;
+                false
             }
+        };
+        if r.is_truncated() {
+            self.truncated += 1;
+            if is_correct {
+                self.truncated_correct += 1;
+            }
+        }
+        if r.has_no_answer() {
+            self.no_answer += 1;
         }
         if let Some(k) = r.shots_used {
             *self.shots_used.entry(k).or_default() += 1;
@@ -143,6 +222,8 @@ fn save_summary(stats: &HashMap<String, CategoryStats>, path: &Path) -> Result<(
     let mut total_wrong = 0u32;
     let mut total_errors = 0u32;
     let mut total_skipped = 0u32;
+    let mut total_truncated = 0u32;
+    let mut total_no_answer = 0u32;
 
     for (category, s) in stats {
         let total = s.total();
@@ -159,6 +240,8 @@ fn save_summary(stats: &HashMap<String, CategoryStats>, path: &Path) -> Result<(
                 "errors": s.errors,
                 "skipped": s.skipped,
                 "extraction_failures": s.extraction_failures,
+                "truncated": s.truncated,
+                "no_answer": s.no_answer,
                 "acc": acc,
             }),
         );
@@ -166,6 +249,8 @@ fn save_summary(stats: &HashMap<String, CategoryStats>, path: &Path) -> Result<(
         total_wrong += s.wrong;
         total_errors += s.errors;
         total_skipped += s.skipped;
+        total_truncated += s.truncated;
+        total_no_answer += s.no_answer;
     }
 
     let total = total_corr + total_wrong + total_errors + total_skipped;
@@ -181,6 +266,8 @@ fn save_summary(stats: &HashMap<String, CategoryStats>, path: &Path) -> Result<(
             "wrong": total_wrong,
             "errors": total_errors,
             "skipped": total_skipped,
+            "truncated": total_truncated,
+            "no_answer": total_no_answer,
             "acc": acc,
         }),
     );
@@ -637,7 +724,7 @@ pub async fn run_evaluation(
         // Count stats from existing results
         let mut cat_stats = CategoryStats::default();
         for r in &existing_results {
-            cat_stats.record_saved(r);
+            cat_stats.record_reply(r);
         }
 
         // Filter to only new questions
@@ -809,6 +896,9 @@ pub async fn run_evaluation(
                                     prompt: None,
                                     shots_used: None,
                                     skipped: true,
+                                    finish_reason: None,
+                                    reasoning_content: None,
+                                    completion_tokens: None,
                                 };
                                 persist(
                                     &results,
@@ -842,9 +932,16 @@ pub async fn run_evaluation(
 
                 let stop = Some(stop_strings(mode)).filter(|s| !s.is_empty());
 
+                struct Reply {
+                    content: String,
+                    reasoning_content: Option<String>,
+                    finish_reason: Option<String>,
+                    usage: Usage,
+                }
+
                 // Send the request in the configured mode. Both arms yield the
-                // generated text, the server's token usage, and the prompt as it
-                // would be logged.
+                // reply text, optional reasoning text, finish_reason, server
+                // token usage, and the prompt as it would be logged.
                 let (outcome, prompt_messages) = match mode {
                     PromptMode::Chat => {
                         let messages = build_messages(
@@ -870,12 +967,23 @@ pub async fn run_evaluation(
                             ignore_eos: None,
                         };
                         let outcome = client.chat_completion(request).await.map(|r| {
-                            let text = r
+                            let (content, reasoning_content, finish_reason) = r
                                 .choices
                                 .first()
-                                .map(|c| c.message.content.clone())
+                                .map(|c| {
+                                    (
+                                        c.message.content.clone(),
+                                        c.message.reasoning_content.clone(),
+                                        c.finish_reason.clone(),
+                                    )
+                                })
                                 .unwrap_or_default();
-                            (text, r.usage)
+                            Reply {
+                                content,
+                                reasoning_content,
+                                finish_reason,
+                                usage: r.usage,
+                            }
                         });
                         let logged = messages
                             .into_iter()
@@ -906,12 +1014,17 @@ pub async fn run_evaluation(
                             logprobs: None,
                         };
                         let outcome = client.completion(request).await.map(|r| {
-                            let text = r
+                            let (content, finish_reason) = r
                                 .choices
                                 .first()
-                                .map(|c| c.text.clone())
+                                .map(|c| (c.text.clone(), c.finish_reason.clone()))
                                 .unwrap_or_default();
-                            (text, r.usage)
+                            Reply {
+                                content,
+                                reasoning_content: None,
+                                finish_reason,
+                                usage: r.usage,
+                            }
                         });
                         let logged = vec![PromptMessage {
                             role: "prompt".to_string(),
@@ -921,7 +1034,7 @@ pub async fn run_evaluation(
                     }
                 };
 
-                let (response_text, usage): (String, Usage) = match outcome {
+                let reply = match outcome {
                     Ok(out) => out,
                     Err(e) => {
                         let error_kind = match e.downcast_ref::<ClientError>() {
@@ -955,6 +1068,7 @@ pub async fn run_evaluation(
                 };
 
                 // Track token usage
+                let usage = reply.usage;
                 {
                     let mut ts = token_stats.lock().await;
                     ts.prompt_tokens.push(usage.prompt_tokens);
@@ -967,7 +1081,11 @@ pub async fn run_evaluation(
                     .completion_tokens
                     .fetch_add(usage.completion_tokens, Ordering::Relaxed);
 
-                let response_text = response_text.trim().to_string();
+                let response_text = reply.content.trim().to_string();
+                let reasoning_content = reply
+                    .reasoning_content
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
 
                 let pred = extract_answer(&response_text);
                 let pred_str = pred.map(|c| c.to_string());
@@ -996,47 +1114,43 @@ pub async fn run_evaluation(
                     prompt: prompt_log,
                     shots_used: Some(shots),
                     skipped: false,
+                    finish_reason: reply.finish_reason,
+                    reasoning_content,
+                    completion_tokens: Some(usage.completion_tokens),
                 };
 
                 // Update stats
                 {
                     let mut s = stats.lock().await;
-                    *s.shots_used.entry(shots).or_default() += 1;
-                    match &pred_str {
-                        Some(p) if p == &question.answer => {
-                            s.correct += 1;
-                            counters.correct.fetch_add(1, Ordering::Relaxed);
-                            overall_counters.correct.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Some(_) => {
-                            s.wrong += 1;
-                            counters.wrong.fetch_add(1, Ordering::Relaxed);
-                            overall_counters.wrong.fetch_add(1, Ordering::Relaxed);
-                        }
-                        None => {
-                            s.wrong += 1;
-                            s.extraction_failures += 1;
-                            counters.wrong.fetch_add(1, Ordering::Relaxed);
-                            counters.extraction_failures.fetch_add(1, Ordering::Relaxed);
-                            overall_counters.wrong.fetch_add(1, Ordering::Relaxed);
-                            overall_counters
-                                .extraction_failures
-                                .fetch_add(1, Ordering::Relaxed);
-                            if verbosity >= 2 {
-                                // Show the tail of the response where the answer should be
-                                let tail = if result.response.len() > 300 {
-                                    format!(
-                                        "...{}",
-                                        &result.response[result.response.len() - 300..]
-                                    )
-                                } else {
-                                    result.response.clone()
-                                };
-                                eprintln!(
-                                    "Extraction failed for Q{}: «{}»",
-                                    question.question_id, tail
-                                );
-                            }
+                    s.record_reply(&result);
+                }
+                match &pred_str {
+                    Some(p) if p == &question.answer => {
+                        counters.correct.fetch_add(1, Ordering::Relaxed);
+                        overall_counters.correct.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(_) => {
+                        counters.wrong.fetch_add(1, Ordering::Relaxed);
+                        overall_counters.wrong.fetch_add(1, Ordering::Relaxed);
+                    }
+                    None => {
+                        counters.wrong.fetch_add(1, Ordering::Relaxed);
+                        counters.extraction_failures.fetch_add(1, Ordering::Relaxed);
+                        overall_counters.wrong.fetch_add(1, Ordering::Relaxed);
+                        overall_counters
+                            .extraction_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        if verbosity >= 2 {
+                            // Show the tail of the response where the answer should be
+                            let tail = if result.response.len() > 300 {
+                                format!("...{}", &result.response[result.response.len() - 300..])
+                            } else {
+                                result.response.clone()
+                            };
+                            eprintln!(
+                                "Extraction failed for Q{}: «{}»",
+                                question.question_id, tail
+                            );
                         }
                     }
                 }
@@ -1124,6 +1238,9 @@ mod tests {
             prompt: None,
             shots_used: Some(5),
             skipped: false,
+            finish_reason: Some("stop".to_string()),
+            reasoning_content: None,
+            completion_tokens: Some(10),
         }
     }
 
@@ -1135,25 +1252,118 @@ mod tests {
         wrong.shots_used = Some(3);
         let mut legacy = sample_result(3);
         legacy.shots_used = None;
+        legacy.finish_reason = None;
 
         for r in [sample_result(1), wrong, legacy] {
-            stats.record_saved(&r);
+            stats.record_reply(&r);
         }
         assert_eq!(stats.correct, 2);
         assert_eq!(stats.wrong, 1);
         assert_eq!(stats.extraction_failures, 0);
+        assert_eq!(stats.truncated, 0);
+        assert_eq!(stats.no_answer, 0);
         assert_eq!(stats.total(), 3);
         assert_eq!(stats.shots_used, BTreeMap::from([(3, 1), (5, 1)]));
     }
 
     #[test]
+    fn resume_reconstructs_truncated_no_answer_and_non_truncated_accuracy() {
+        let mut stats = CategoryStats::default();
+
+        // 1. Normal correct reply
+        let r1 = sample_result(1);
+
+        // 2. Normal wrong reply
+        let mut r2 = sample_result(2);
+        r2.response = "the answer is (B)".to_string();
+        r2.pred = Some("B".to_string());
+
+        // 3. Truncated mid-thinking (reasoning_content only, empty response)
+        let mut r3 = sample_result(3);
+        r3.response = String::new();
+        r3.reasoning_content = Some("still thinking".to_string());
+        r3.pred = None;
+        r3.finish_reason = Some("length".to_string());
+
+        // 4. Truncated reply that still produced a correct answer before cap
+        let mut r4 = sample_result(4);
+        r4.finish_reason = Some("length".to_string());
+
+        // 5. Non-truncated reply with inline unclosed <think> (no answer text)
+        let mut r5 = sample_result(5);
+        r5.response = "<think>never closed".to_string();
+        r5.pred = None;
+        r5.finish_reason = Some("stop".to_string());
+
+        // 6. Non-truncated extraction failure that DOES have answer text
+        let mut r6 = sample_result(6);
+        r6.response = "none of the choices match".to_string();
+        r6.pred = None;
+        r6.finish_reason = Some("stop".to_string());
+
+        for r in [r1, r2, r3, r4, r5, r6] {
+            stats.record_reply(&r);
+        }
+
+        assert_eq!(stats.correct, 2);
+        assert_eq!(stats.wrong, 4);
+        assert_eq!(stats.extraction_failures, 3);
+        assert_eq!(stats.truncated, 2);
+        assert_eq!(stats.truncated_correct, 1);
+        assert_eq!(stats.no_answer, 2);
+        // Non-truncated replies: r1 (correct), r2 (wrong), r5 (wrong), r6 (wrong) -> 1 / 4 = 25%
+        assert_eq!(stats.non_truncated_replies(), 4);
+        assert_eq!(stats.non_truncated_correct(), 1);
+        assert_eq!(stats.non_truncated_accuracy(), Some(25.0));
+    }
+
+    #[test]
+    fn non_truncated_accuracy_is_none_when_all_replies_truncated() {
+        let mut stats = CategoryStats::default();
+        let mut truncated_correct = sample_result(1);
+        truncated_correct.finish_reason = Some("length".to_string());
+        let mut truncated_empty = sample_result(2);
+        truncated_empty.response = String::new();
+        truncated_empty.pred = None;
+        truncated_empty.finish_reason = Some("length".to_string());
+
+        stats.record_reply(&truncated_correct);
+        stats.record_reply(&truncated_empty);
+        stats.errors = 1;
+        stats.skipped = 1;
+
+        assert_eq!(stats.truncated, 2);
+        assert_eq!(stats.truncated_correct, 1);
+        assert_eq!(stats.non_truncated_replies(), 0);
+        assert_eq!(stats.non_truncated_accuracy(), None);
+    }
+
+    #[test]
     fn result_without_new_fields_still_loads() {
-        let json = r#"[{"question_id": 1, "question": "q", "category": "c",
-            "options": ["a"], "answer": "A", "answer_index": 0,
-            "response": "the answer is (A)", "pred": "A"}]"#;
-        let r: Vec<QuestionResult> = serde_json::from_str(json).unwrap();
-        assert_eq!(r[0].shots_used, None);
-        assert!(!r[0].skipped);
+        let json = r#"[
+            {"question_id": 1, "question": "q", "category": "c",
+             "options": ["a"], "answer": "A", "answer_index": 0,
+             "response": "the answer is (A)", "pred": "A"},
+            {"question_id": 2, "question": "q2", "category": "c",
+             "options": ["a"], "answer": "A", "answer_index": 0,
+             "response": "", "pred": null}
+        ]"#;
+        let results: Vec<QuestionResult> = serde_json::from_str(json).unwrap();
+        assert_eq!(results[0].shots_used, None);
+        assert!(!results[0].skipped);
+        assert_eq!(results[0].finish_reason, None);
+        assert_eq!(results[0].reasoning_content, None);
+        assert_eq!(results[0].completion_tokens, None);
+
+        let mut stats = CategoryStats::default();
+        for r in &results {
+            stats.record_reply(r);
+        }
+        assert_eq!(stats.correct, 1);
+        assert_eq!(stats.wrong, 1);
+        assert_eq!(stats.truncated, 0);
+        assert_eq!(stats.no_answer, 1);
+        assert_eq!(stats.non_truncated_accuracy(), Some(50.0));
     }
 
     #[test]
@@ -1678,6 +1888,157 @@ mod tests {
             gen_calls.assert_async().await;
             assert_eq!(result.category_stats[CATEGORY].correct, 2);
             assert!(dir.path().join(RUN_CONFIG_FILE).exists());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn chat_mode_records_finish_reason_reasoning_content_and_truncation_stats() {
+            let mut server = Server::new_async().await;
+            let dir = tempfile::tempdir().unwrap();
+            let call = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let call_clone = call.clone();
+            let chat = server
+                .mock("POST", "/v1/chat/completions")
+                .with_body_from_request(move |_| {
+                    let n = call_clone.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        json!({
+                            "id": "x1", "object": "chat.completion", "created": 0, "model": "m",
+                            "choices": [{
+                                "index": 0,
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "The answer is (A).",
+                                    "reasoning_content": "First step, then conclude A."
+                                }
+                            }],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 40, "total_tokens": 50}
+                        })
+                        .to_string()
+                        .into_bytes()
+                    } else {
+                        json!({
+                            "id": "x2", "object": "chat.completion", "created": 0, "model": "m",
+                            "choices": [{
+                                "index": 0,
+                                "finish_reason": "length",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "reasoning_content": "Thinking without finishing..."
+                                }
+                            }],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 100, "total_tokens": 110}
+                        })
+                        .to_string()
+                        .into_bytes()
+                    }
+                })
+                .expect(2)
+                .create_async()
+                .await;
+
+            let cfg = config(&server, "chat", None);
+            let result = run(&cfg, dir.path()).await.unwrap();
+            chat.assert_async().await;
+
+            let stats = &result.category_stats[CATEGORY];
+            assert_eq!(stats.correct, 1);
+            assert_eq!(stats.wrong, 1);
+            assert_eq!(stats.extraction_failures, 1);
+            assert_eq!(stats.truncated, 1);
+            assert_eq!(stats.truncated_correct, 0);
+            assert_eq!(stats.no_answer, 1);
+            assert_eq!(stats.non_truncated_accuracy(), Some(100.0));
+            assert_eq!(result.token_stats.completion_tokens, vec![40, 100]);
+
+            let results = saved(dir.path());
+            assert_eq!(results.len(), 2);
+            let stopped = results
+                .iter()
+                .find(|r| r.finish_reason.as_deref() == Some("stop"))
+                .expect("stopped reply saved");
+            assert_eq!(
+                stopped.reasoning_content.as_deref(),
+                Some("First step, then conclude A.")
+            );
+            assert_eq!(stopped.completion_tokens, Some(40));
+
+            let truncated = results
+                .iter()
+                .find(|r| r.finish_reason.as_deref() == Some("length"))
+                .expect("truncated reply saved");
+            assert_eq!(truncated.response, "");
+            assert_eq!(
+                truncated.reasoning_content.as_deref(),
+                Some("Thinking without finishing...")
+            );
+            assert_eq!(truncated.completion_tokens, Some(100));
+
+            // Resuming from the saved directory reproduces identical stats with no new requests.
+            let resumed = run(&cfg, dir.path()).await.unwrap();
+            chat.assert_async().await;
+            let rstats = &resumed.category_stats[CATEGORY];
+            assert_eq!(rstats.correct, 1);
+            assert_eq!(rstats.wrong, 1);
+            assert_eq!(rstats.truncated, 1);
+            assert_eq!(rstats.no_answer, 1);
+            assert_eq!(rstats.non_truncated_accuracy(), Some(100.0));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn completion_mode_records_finish_reason_and_truncated_correct() {
+            let mut server = Server::new_async().await;
+            let dir = tempfile::tempdir().unwrap();
+            let call = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let call_clone = call.clone();
+            let comp = server
+                .mock("POST", "/v1/completions")
+                .with_body_from_request(move |_| {
+                    let n = call_clone.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Truncated reply that still stated the correct answer.
+                        json!({
+                            "choices": [{
+                                "text": " The answer is (A). Extra trailing explanation...",
+                                "index": 0,
+                                "finish_reason": "length"
+                            }],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 100, "total_tokens": 110}
+                        })
+                        .to_string()
+                        .into_bytes()
+                    } else {
+                        // Non-truncated reply that answered wrongly.
+                        json!({
+                            "choices": [{
+                                "text": " The answer is (B).",
+                                "index": 0,
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22}
+                        })
+                        .to_string()
+                        .into_bytes()
+                    }
+                })
+                .expect(2)
+                .create_async()
+                .await;
+
+            let result = run(&config(&server, "completion", None), dir.path())
+                .await
+                .unwrap();
+            comp.assert_async().await;
+
+            let stats = &result.category_stats[CATEGORY];
+            assert_eq!(stats.correct, 1);
+            assert_eq!(stats.wrong, 1);
+            assert_eq!(stats.truncated, 1);
+            assert_eq!(stats.truncated_correct, 1);
+            assert_eq!(stats.no_answer, 0);
+            // The only non-truncated reply was wrong, so non-truncated accuracy is 0%.
+            assert_eq!(stats.non_truncated_accuracy(), Some(0.0));
         }
     }
 }

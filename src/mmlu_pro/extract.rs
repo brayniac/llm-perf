@@ -18,13 +18,19 @@ fn strip_thinking_tags(text: &str) -> String {
     result
 }
 
+/// Return the reply text outside thinking/reasoning blocks, trimmed of
+/// whitespace — the text [`extract_answer`] searches for an answer choice.
+pub fn answer_text(text: &str) -> String {
+    strip_thinking_tags(text).trim().to_string()
+}
+
 /// Three-stage answer extraction matching the original TIGER-Lab logic,
 /// with thinking-model support (strip tags first).
 ///
 /// Returns None on failure — no random guessing.
 pub fn extract_answer(text: &str) -> Option<char> {
-    let cleaned = strip_thinking_tags(text);
-    let text = cleaned.trim();
+    let cleaned = answer_text(text);
+    let text = cleaned.as_str();
 
     // Stage 1: "answer is (X)" pattern
     if let Some(answer) = extract_answer_is(text) {
@@ -148,5 +154,18 @@ mod tests {
         // so extraction should fail rather than score against the chain-of-thought.
         let text = "<think>Let me work through this. If X then the answer is A, but I should check";
         assert_eq!(extract_answer(text), None);
+    }
+
+    #[test]
+    fn answer_text_strips_thinking_blocks_and_whitespace() {
+        assert!(answer_text("").is_empty());
+        assert!(answer_text("   \n\t  ").is_empty());
+        assert!(answer_text("<think>still thinking without closing").is_empty());
+        assert!(answer_text("<think>finished thinking</think>   \n").is_empty());
+        assert_eq!(
+            answer_text("<think>steps</think>\n  The answer is (B). "),
+            "The answer is (B)."
+        );
+        assert_eq!(answer_text("  Plain reply  "), "Plain reply");
     }
 }

@@ -103,6 +103,9 @@ fn generate_text_report(
     let mut total_extraction_failures = 0u32;
     let mut total_errors = 0u32;
     let mut total_skipped = 0u32;
+    let mut total_truncated = 0u32;
+    let mut total_truncated_correct = 0u32;
+    let mut total_no_answer = 0u32;
     let categories = order_categories(stats);
 
     for category in &categories {
@@ -117,6 +120,12 @@ fn generate_text_report(
                 "{}: {}/{} ({:.2}%), {} extraction failures",
                 category, s.correct, total, acc, s.extraction_failures
             );
+            if s.truncated > 0 {
+                detail.push_str(&format!(", {} truncated", s.truncated));
+            }
+            if s.no_answer > 0 {
+                detail.push_str(&format!(", {} no answer", s.no_answer));
+            }
             if s.errors > 0 {
                 detail.push_str(&format!(", {} errors", s.errors));
             }
@@ -129,6 +138,9 @@ fn generate_text_report(
             total_extraction_failures += s.extraction_failures;
             total_errors += s.errors;
             total_skipped += s.skipped;
+            total_truncated += s.truncated;
+            total_truncated_correct += s.truncated_correct;
+            total_no_answer += s.no_answer;
         }
     }
 
@@ -141,11 +153,30 @@ fn generate_text_report(
     } else {
         0.0
     };
+    let total_non_truncated = (total_corr + total_wrong).saturating_sub(total_truncated);
+    let total_non_truncated_corr = total_corr.saturating_sub(total_truncated_correct);
     lines.push(format!("Total: {}/{}, {:.2}%", total_corr, total, acc));
     lines.push(format!(
         "Extraction failures: {} (counted as wrong)",
         total_extraction_failures
     ));
+    lines.push(format!(
+        "Truncated (finish_reason=length): {}",
+        total_truncated
+    ));
+    lines.push(format!("No answer text: {}", total_no_answer));
+    match non_truncated_accuracy(
+        total_corr,
+        total_wrong,
+        total_truncated,
+        total_truncated_correct,
+    ) {
+        Some(nt_acc) => lines.push(format!(
+            "Non-truncated accuracy: {}/{}, {:.2}%",
+            total_non_truncated_corr, total_non_truncated, nt_acc
+        )),
+        None => lines.push("Non-truncated accuracy: n/a (0 non-truncated replies)".to_string()),
+    }
     if total_errors > 0 {
         lines.push(format!("Request errors: {}", total_errors));
     }
@@ -205,7 +236,7 @@ fn generate_text_report(
     lines.push(String::new());
 
     // Token usage
-    if !token_stats.prompt_tokens.is_empty() {
+    if !token_stats.prompt_tokens.is_empty() && !token_stats.completion_tokens.is_empty() {
         let duration_secs = elapsed.as_secs_f64();
 
         let ptoks: Vec<f64> = token_stats
@@ -228,6 +259,10 @@ fn generate_text_report(
         let c_max = ctoks.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let c_sum: f64 = ctoks.iter().sum();
         let c_avg = c_sum / ctoks.len() as f64;
+        let mut sorted_ctoks = token_stats.completion_tokens.clone();
+        sorted_ctoks.sort_unstable();
+        let c_p50 = percentile_u32(&sorted_ctoks, 50.0);
+        let c_p95 = percentile_u32(&sorted_ctoks, 95.0);
 
         lines.push("Token Usage:".to_string());
         lines.push(format!(
@@ -245,6 +280,10 @@ fn generate_text_report(
             c_max,
             c_sum,
             c_sum / duration_secs
+        ));
+        lines.push(format!(
+            "Completion token quantiles: p50 {}, p95 {}",
+            c_p50, c_p95
         ));
         lines.push(String::new());
     }
@@ -285,6 +324,9 @@ fn generate_json_report(
     let mut total_extraction_failures = 0u32;
     let mut total_errors = 0u32;
     let mut total_skipped = 0u32;
+    let mut total_truncated = 0u32;
+    let mut total_truncated_correct = 0u32;
+    let mut total_no_answer = 0u32;
 
     let mut category_results = serde_json::Map::new();
     for category in &categories {
@@ -305,6 +347,9 @@ fn generate_json_report(
                     "total": total,
                     "accuracy": round2(acc),
                     "extraction_failures": s.extraction_failures,
+                    "truncated": s.truncated,
+                    "no_answer": s.no_answer,
+                    "non_truncated_accuracy": s.non_truncated_accuracy().map(round2),
                 }),
             );
             total_correct += s.correct;
@@ -312,6 +357,9 @@ fn generate_json_report(
             total_extraction_failures += s.extraction_failures;
             total_errors += s.errors;
             total_skipped += s.skipped;
+            total_truncated += s.truncated;
+            total_truncated_correct += s.truncated_correct;
+            total_no_answer += s.no_answer;
         }
     }
 
@@ -321,6 +369,13 @@ fn generate_json_report(
     } else {
         0.0
     };
+    let overall_non_truncated_acc = non_truncated_accuracy(
+        total_correct,
+        total_wrong,
+        total_truncated,
+        total_truncated_correct,
+    )
+    .map(round2);
 
     let mut report = serde_json::json!({
         "timestamp": chrono::Local::now().to_rfc3339(),
@@ -344,6 +399,9 @@ fn generate_json_report(
             "total": total,
             "accuracy": round2(overall_acc),
             "extraction_failures": total_extraction_failures,
+            "truncated": total_truncated,
+            "no_answer": total_no_answer,
+            "non_truncated_accuracy": overall_non_truncated_acc,
         },
         "shots_used": shots_distribution(stats)
             .into_iter()
@@ -358,7 +416,7 @@ fn generate_json_report(
     }
 
     // Token usage
-    if !token_stats.prompt_tokens.is_empty() {
+    if !token_stats.prompt_tokens.is_empty() && !token_stats.completion_tokens.is_empty() {
         let duration_secs = elapsed.as_secs_f64();
 
         let ptoks: Vec<f64> = token_stats
@@ -374,6 +432,8 @@ fn generate_json_report(
 
         let p_sum: f64 = ptoks.iter().sum();
         let c_sum: f64 = ctoks.iter().sum();
+        let mut sorted_ctoks = token_stats.completion_tokens.clone();
+        sorted_ctoks.sort_unstable();
 
         report["tokens"] = serde_json::json!({
             "prompt": {
@@ -387,6 +447,8 @@ fn generate_json_report(
                 "min": ctoks.iter().cloned().fold(f64::INFINITY, f64::min) as u64,
                 "max": ctoks.iter().cloned().fold(f64::NEG_INFINITY, f64::max) as u64,
                 "average": round2(c_sum / ctoks.len() as f64),
+                "p50": percentile_u32(&sorted_ctoks, 50.0),
+                "p95": percentile_u32(&sorted_ctoks, 95.0),
                 "total": c_sum as u64,
                 "tokens_per_second": round2(c_sum / duration_secs),
             },
@@ -416,6 +478,33 @@ fn shots_distribution(stats: &HashMap<String, CategoryStats>) -> BTreeMap<usize,
         }
     }
     dist
+}
+
+/// Accuracy percentage (0..=100) among replies that were not truncated, or
+/// `None` when there were no non-truncated replies.
+fn non_truncated_accuracy(
+    correct: u32,
+    wrong: u32,
+    truncated: u32,
+    truncated_correct: u32,
+) -> Option<f64> {
+    let non_truncated = (correct + wrong).saturating_sub(truncated);
+    if non_truncated > 0 {
+        Some(correct.saturating_sub(truncated_correct) as f64 / non_truncated as f64 * 100.0)
+    } else {
+        None
+    }
+}
+
+/// Rounded-index percentile from a sorted slice, matching the quantile
+/// formula used in `kl_divergence` and `replay::runner`. Returns `0` for
+/// an empty slice.
+fn percentile_u32(sorted: &[u32], pct: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = (pct / 100.0 * (sorted.len() - 1) as f64).round() as usize;
+    sorted[idx.min(sorted.len() - 1)] as u64
 }
 
 fn round2(v: f64) -> f64 {
@@ -448,6 +537,16 @@ fn format_duration(d: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Deserialize;
+
+    fn sample_config() -> Config {
+        toml::from_str("[endpoint]\nbase_url = \"http://localhost:8080/v1\"\n[inference]\n[load]\n")
+            .unwrap()
+    }
+
+    fn read_json_report(dir: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("report.json")).unwrap()).unwrap()
+    }
 
     #[test]
     fn shots_distribution_sums_categories() {
@@ -460,5 +559,306 @@ mod tests {
         let stats = HashMap::from([("a".to_string(), a), ("b".to_string(), b)]);
         let dist = shots_distribution(&stats);
         assert_eq!(dist, BTreeMap::from([(0, 1), (4, 2), (5, 13)]));
+    }
+
+    #[test]
+    fn percentile_u32_handles_single_and_multi_element_slices() {
+        assert_eq!(percentile_u32(&[], 50.0), 0);
+        assert_eq!(percentile_u32(&[42], 50.0), 42);
+        assert_eq!(percentile_u32(&[42], 95.0), 42);
+        let values: Vec<u32> = (0..=20).map(|i| i * 10).collect();
+        assert_eq!(percentile_u32(&values, 50.0), 100);
+        assert_eq!(percentile_u32(&values, 95.0), 190);
+        // Fractional indices (0.5 * 9 = 4.5 -> 5, 0.95 * 9 = 8.55 -> 9) distinguish round from floor.
+        let ten: Vec<u32> = (1..=10).collect();
+        assert_eq!(percentile_u32(&ten, 50.0), 6);
+        assert_eq!(percentile_u32(&ten, 95.0), 10);
+    }
+
+    #[test]
+    fn json_report_includes_truncation_no_answer_and_non_truncated_accuracy() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // math: 3 correct (1 truncated_correct), 3 wrong (1 truncated + no_answer, 1 non-truncated + no_answer),
+        // 1 error, 1 skipped.
+        // Replies = 6, truncated = 2 -> non_truncated = 4, non_truncated_correct = 2 -> 50.0%.
+        // Overall total = 8, accuracy = 3/8 = 37.5%.
+        let math = CategoryStats {
+            correct: 3,
+            wrong: 3,
+            extraction_failures: 2,
+            errors: 1,
+            skipped: 1,
+            shots_used: BTreeMap::from([(5, 6)]),
+            truncated: 2,
+            truncated_correct: 1,
+            no_answer: 2,
+        };
+
+        // physics: 2 replies, both truncated (0 correct, 2 wrong, 2 no_answer) -> non_truncated_accuracy = null.
+        let physics = CategoryStats {
+            correct: 0,
+            wrong: 2,
+            extraction_failures: 2,
+            errors: 0,
+            skipped: 0,
+            shots_used: BTreeMap::from([(5, 2)]),
+            truncated: 2,
+            truncated_correct: 0,
+            no_answer: 2,
+        };
+
+        // biology: 2 non-truncated replies, both correct -> 100.0%.
+        let biology = CategoryStats {
+            correct: 2,
+            wrong: 0,
+            extraction_failures: 0,
+            errors: 0,
+            skipped: 0,
+            shots_used: BTreeMap::from([(5, 2)]),
+            truncated: 0,
+            truncated_correct: 0,
+            no_answer: 0,
+        };
+
+        let stats = HashMap::from([
+            ("math".to_string(), math),
+            ("physics".to_string(), physics),
+            ("biology".to_string(), biology),
+        ]);
+        let tokens = TokenStats::default();
+        generate_json_report(
+            &sample_config(),
+            "test-model",
+            &stats,
+            &tokens,
+            Duration::from_secs(10),
+            dir.path(),
+        );
+
+        let report = read_json_report(dir.path());
+
+        // Per-category checks
+        assert_eq!(report["categories"]["math"]["truncated"], 2);
+        assert_eq!(report["categories"]["math"]["no_answer"], 2);
+        assert_eq!(report["categories"]["math"]["non_truncated_accuracy"], 50.0);
+
+        assert_eq!(report["categories"]["physics"]["truncated"], 2);
+        assert_eq!(report["categories"]["physics"]["no_answer"], 2);
+        assert!(report["categories"]["physics"]["non_truncated_accuracy"].is_null());
+
+        assert_eq!(report["categories"]["biology"]["truncated"], 0);
+        assert_eq!(report["categories"]["biology"]["no_answer"], 0);
+        assert_eq!(
+            report["categories"]["biology"]["non_truncated_accuracy"],
+            100.0
+        );
+
+        // Overall checks:
+        // replies = 6 + 2 + 2 = 10, truncated = 4 -> non_truncated = 6.
+        // non_truncated_correct = (3 - 1) + (0 - 0) + (2 - 0) = 4 -> 4/6 = 66.67%
+        // (distinct from macro average of [50.0, 100.0] = 75.0% and from overall accuracy 5/12 = 41.67%).
+        assert_eq!(report["overall"]["truncated"], 4);
+        assert_eq!(report["overall"]["no_answer"], 4);
+        assert_eq!(report["overall"]["non_truncated_accuracy"], 66.67);
+        assert_eq!(report["overall"]["accuracy"], 41.67);
+    }
+
+    #[test]
+    fn json_report_overall_non_truncated_accuracy_is_null_when_all_replies_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let stats = HashMap::from([(
+            "math".to_string(),
+            CategoryStats {
+                correct: 1,
+                wrong: 2,
+                extraction_failures: 2,
+                errors: 1,
+                skipped: 1,
+                shots_used: BTreeMap::from([(5, 3)]),
+                truncated: 3,
+                truncated_correct: 1,
+                no_answer: 2,
+            },
+        )]);
+        generate_report(
+            &sample_config(),
+            "test-model",
+            &stats,
+            &TokenStats::default(),
+            Duration::from_secs(5),
+            dir.path(),
+        );
+
+        let report = read_json_report(dir.path());
+        assert_eq!(report["overall"]["truncated"], 3);
+        assert_eq!(report["overall"]["no_answer"], 2);
+        assert!(report["overall"]["non_truncated_accuracy"].is_null());
+        let txt = std::fs::read_to_string(dir.path().join("report.txt")).unwrap();
+        assert!(txt.contains("Truncated (finish_reason=length): 3"));
+        assert!(txt.contains("No answer text: 2"));
+        assert!(txt.contains("Non-truncated accuracy: n/a (0 non-truncated replies)"));
+    }
+
+    #[test]
+    fn json_report_includes_completion_token_p50_and_p95() {
+        let dir = tempfile::tempdir().unwrap();
+        let stats = HashMap::from([(
+            "math".to_string(),
+            CategoryStats {
+                correct: 21,
+                ..Default::default()
+            },
+        )]);
+
+        // Unsorted 21 values (0..=20 scaled, skewed tail) so min, p50, average, p95, max are all distinct.
+        let completion_tokens = vec![
+            4096, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240, 250,
+            260, 270, 280, 1000,
+        ];
+        let prompt_tokens = vec![50; completion_tokens.len()];
+        let tokens = TokenStats {
+            prompt_tokens,
+            completion_tokens,
+        };
+
+        generate_json_report(
+            &sample_config(),
+            "test-model",
+            &stats,
+            &tokens,
+            Duration::from_secs(10),
+            dir.path(),
+        );
+
+        let report = read_json_report(dir.path());
+        let comp = &report["tokens"]["completion"];
+        // Sorted: [100, 110, ..., 280 (idx 18), 1000 (idx 19), 4096 (idx 20)]
+        // idx(p50) = round(0.5 * 20) = 10 -> 200
+        // idx(p95) = round(0.95 * 20) = 19 -> 1000
+        assert_eq!(comp["min"], 100);
+        assert_eq!(comp["p50"], 200);
+        assert_eq!(comp["p95"], 1000);
+        assert_eq!(comp["max"], 4096);
+    }
+
+    #[test]
+    fn old_report_consumer_deserializes_new_report_json() {
+        // Mirrors a pre-v0.1.26 consumer that reads only the legacy fields.
+        #[derive(Debug, Deserialize)]
+        struct OldReport {
+            #[allow(dead_code)]
+            timestamp: String,
+            config: OldConfig,
+            overall: OldCounts,
+            shots_used: BTreeMap<String, u32>,
+            categories: BTreeMap<String, OldCounts>,
+            elapsed_seconds: f64,
+            tokens: OldTokens,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct OldConfig {
+            model: String,
+            base_url: String,
+            temperature: f32,
+            top_p: f32,
+            max_tokens: u32,
+            concurrent_requests: usize,
+            subset: f64,
+            mode: String,
+            num_shots: usize,
+            max_context_tokens: Option<u32>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct OldCounts {
+            correct: u32,
+            wrong: u32,
+            errors: u32,
+            skipped: u32,
+            total: u32,
+            accuracy: f64,
+            extraction_failures: u32,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct OldTokens {
+            prompt: OldTokenSummary,
+            completion: OldTokenSummary,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct OldTokenSummary {
+            min: u64,
+            max: u64,
+            average: f64,
+            total: u64,
+            tokens_per_second: f64,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let stats = HashMap::from([(
+            "math".to_string(),
+            CategoryStats {
+                correct: 2,
+                wrong: 1,
+                extraction_failures: 1,
+                errors: 0,
+                skipped: 0,
+                shots_used: BTreeMap::from([(5, 3)]),
+                truncated: 1,
+                truncated_correct: 0,
+                no_answer: 1,
+            },
+        )]);
+        let tokens = TokenStats {
+            prompt_tokens: vec![100, 120, 140],
+            completion_tokens: vec![20, 50, 4096],
+        };
+
+        generate_json_report(
+            &sample_config(),
+            "test-model",
+            &stats,
+            &tokens,
+            Duration::from_secs(10),
+            dir.path(),
+        );
+
+        let raw = std::fs::read_to_string(dir.path().join("report.json")).unwrap();
+        let old: OldReport = serde_json::from_str(&raw).unwrap();
+
+        assert_eq!(old.config.model, "test-model");
+        assert_eq!(old.config.base_url, "http://localhost:8080/v1");
+        assert_eq!(old.config.temperature, 0.0);
+        assert_eq!(old.config.top_p, 1.0);
+        assert_eq!(old.config.max_tokens, 4096);
+        assert_eq!(old.config.concurrent_requests, 1);
+        assert_eq!(old.config.subset, 1.0);
+        assert_eq!(old.config.mode, "chat");
+        assert_eq!(old.config.num_shots, 5);
+        assert_eq!(old.config.max_context_tokens, None);
+        assert_eq!(old.overall.correct, 2);
+        assert_eq!(old.overall.wrong, 1);
+        assert_eq!(old.overall.errors, 0);
+        assert_eq!(old.overall.skipped, 0);
+        assert_eq!(old.overall.total, 3);
+        assert_eq!(old.overall.accuracy, 66.67);
+        assert_eq!(old.overall.extraction_failures, 1);
+        assert_eq!(old.shots_used.get("5"), Some(&3));
+        assert_eq!(old.categories["math"].correct, 2);
+        assert_eq!(old.categories["math"].total, 3);
+        assert_eq!(old.elapsed_seconds, 10.0);
+        assert_eq!(old.tokens.prompt.min, 100);
+        assert_eq!(old.tokens.prompt.max, 140);
+        assert_eq!(old.tokens.prompt.average, 120.0);
+        assert_eq!(old.tokens.prompt.total, 360);
+        assert_eq!(old.tokens.prompt.tokens_per_second, 36.0);
+        assert_eq!(old.tokens.completion.min, 20);
+        assert_eq!(old.tokens.completion.max, 4096);
+        assert_eq!(old.tokens.completion.average, 1388.67);
+        assert_eq!(old.tokens.completion.total, 4166);
+        assert_eq!(old.tokens.completion.tokens_per_second, 416.6);
     }
 }
