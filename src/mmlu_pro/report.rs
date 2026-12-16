@@ -496,10 +496,13 @@ fn non_truncated_accuracy(
     }
 }
 
-/// Nearest-rank percentile from a non-empty sorted slice, matching the
-/// quantile formula used in `kl_divergence` and `replay::runner`.
+/// Rounded-index percentile from a sorted slice, matching the quantile
+/// formula used in `kl_divergence` and `replay::runner`. Returns `0` for
+/// an empty slice.
 fn percentile_u32(sorted: &[u32], pct: f64) -> u64 {
-    debug_assert!(!sorted.is_empty());
+    if sorted.is_empty() {
+        return 0;
+    }
     let idx = (pct / 100.0 * (sorted.len() - 1) as f64).round() as usize;
     sorted[idx.min(sorted.len() - 1)] as u64
 }
@@ -560,11 +563,16 @@ mod tests {
 
     #[test]
     fn percentile_u32_handles_single_and_multi_element_slices() {
+        assert_eq!(percentile_u32(&[], 50.0), 0);
         assert_eq!(percentile_u32(&[42], 50.0), 42);
         assert_eq!(percentile_u32(&[42], 95.0), 42);
         let values: Vec<u32> = (0..=20).map(|i| i * 10).collect();
         assert_eq!(percentile_u32(&values, 50.0), 100);
         assert_eq!(percentile_u32(&values, 95.0), 190);
+        // Fractional indices (0.5 * 9 = 4.5 -> 5, 0.95 * 9 = 8.55 -> 9) distinguish round from floor.
+        let ten: Vec<u32> = (1..=10).collect();
+        assert_eq!(percentile_u32(&ten, 50.0), 6);
+        assert_eq!(percentile_u32(&ten, 95.0), 10);
     }
 
     #[test]

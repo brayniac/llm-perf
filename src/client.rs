@@ -334,7 +334,7 @@ where
 
 /// Assistant message returned inside a non-streaming `/chat/completions`
 /// choice. Servers with a reasoning parser (llama-server, vLLM) put thinking
-/// text in `reasoning_content` and may send `content` as `""` or `null` when a
+/// text in `reasoning_content` and can send `content` as `""` or `null` when a
 /// reply ends before producing answer text.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponseMessage {
