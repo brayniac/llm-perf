@@ -699,7 +699,10 @@ mod tests {
 
         let sets = label_sets(&path);
         assert!(
-            sets.contains(&labels(&[("role", ROLE_SERVICE), ("source", "vllm")])),
+            sets.iter().any(|l| {
+                l.get(ROLE).map(String::as_str) == Some(ROLE_SERVICE)
+                    && l.get("source").map(String::as_str) == Some("vllm")
+            }),
             "{sets:?}"
         );
     }

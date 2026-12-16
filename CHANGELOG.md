@@ -9,6 +9,15 @@ All notable changes to this project will be documented in this file.
 - `mmlu-pro` `report.json` adds `truncated` (replies with `finish_reason == "length"`), `no_answer` (replies with no answer text outside thinking tags), and `non_truncated_accuracy` (accuracy percentage among replies that were not truncated, or `null` when none were) in `overall` and each entry of `categories`, and adds `p50` and `p95` under `tokens.completion` (covering replies from the current invocation and omitted on a full resume, matching the rest of `tokens`). Matching lines are added to `report.txt` and `truncated`/`no_answer` to `<category>_summary.json`. All pre-existing `report.json` fields remain unchanged. Each `<category>_result.json` entry now records `finish_reason`, `reasoning_content` (when returned by a reasoning parser, including replies whose `content` is `null` or empty), and `completion_tokens`; older result files without these fields still load and resume. (brayniac/llm-perf#14)
   - Library: `client::Choice.message` is now `client::ResponseMessage` (adds `reasoning_content: Option<String>`, deserializes `content: null` as `""`, and derives `Deserialize` only, not `Serialize`); `mmlu_pro::evaluate::QuestionResult` gains `finish_reason`, `reasoning_content`, and `completion_tokens`; `mmlu_pro::evaluate::CategoryStats` gains `truncated`, `truncated_correct`, and `no_answer`; struct literals and exhaustive patterns for `Choice`, `QuestionResult`, and `CategoryStats` must update. New items: `client::ResponseMessage`, `mmlu_pro::extract::answer_text`, `QuestionResult::{is_truncated, has_no_answer}`, `CategoryStats::{replies, non_truncated_replies, non_truncated_correct, non_truncated_accuracy}`.
 
+### Changes
+
+- `.dendro` recordings now use dendro schema 5 (was schema 4 in v0.1.21 to v0.1.25); readers on `dendro` 0.5.1 or earlier (`metriken-storage` 0.3.2 or earlier) open only schema 4 and refuse schema 5 archives. Remote server recordings in `.dendro` archives now also carry an `endpoint` label naming the scraped or streamed URL alongside `role` and `source`. Standalone parquet output written at exit (`[metrics] output` not ending in `.dendro`) is unchanged. (brayniac/llm-perf#15)
+
+### Security
+
+- Bump `libsqlite3-sys` 0.38.2 -> 0.39.1 (RUSTSEC-2026-0459 / CVE-2026-119375) through `metriken` 0.11.8, `metriken-exposition` 0.28.0, `metriken-recorder` 0.17.0, `metriken-storage` 0.15.1, `dendro` 0.8.3, and `rusqlite` 0.41.1, and remove the `RUSTSEC-2026-0459` ignore from `.cargo/audit.toml`. (brayniac/llm-perf#15)
+- Bump `parquet` 60.1.0 -> 60.2.0 (unsound: RUSTSEC-2026-0595) with `arrow` 60.1.0 -> 60.2.0, for this repository's builds and shipped binaries. (brayniac/llm-perf#15)
+
 ## [0.1.25] - 2026-12-15
 
 ### Bug Fixes

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use metriken::HistogramGroup;
+use metriken::CounterHistogramGroup;
 use metriken::histogram::Histogram;
 use serde::Serialize;
 use std::time::{Duration, SystemTime};
@@ -482,8 +482,8 @@ impl ReportBuilder {
         })
     }
 
-    /// Merge all histograms in a HistogramGroup into a single combined histogram.
-    fn merge_group(group: &HistogramGroup) -> Option<Histogram> {
+    /// Merge all histograms in a CounterHistogramGroup into a single combined histogram.
+    fn merge_group(group: &CounterHistogramGroup) -> Option<Histogram> {
         let histograms = group.load_all()?;
         let mut merged: Option<Histogram> = None;
         for h in histograms {
@@ -496,7 +496,7 @@ impl ReportBuilder {
     }
 
     /// Merge a subset of histograms from a group by index range.
-    fn merge_group_indices(group: &HistogramGroup, indices: &[usize]) -> Option<Histogram> {
+    fn merge_group_indices(group: &CounterHistogramGroup, indices: &[usize]) -> Option<Histogram> {
         let mut merged: Option<Histogram> = None;
         for &idx in indices {
             if let Some(h) = group.load(idx) {
@@ -1051,11 +1051,11 @@ mod tests {
 
     #[test]
     fn mean_uses_bucket_center_not_upper_edge() {
-        use metriken::AtomicHistogram;
+        use metriken::AtomicCounterHistogram;
 
         // 1.5 ms lands in a wide histogram bucket (grouping_power=7), so the
         // bucket's upper edge is strictly above its center.
-        let h = AtomicHistogram::new(7, 64);
+        let h = AtomicCounterHistogram::new(7, 64);
         h.increment(1_500_000).unwrap();
         let loaded = h.load().unwrap();
 
