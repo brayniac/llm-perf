@@ -322,6 +322,30 @@ pub struct Message {
     pub content: String,
 }
 
+/// Deserialize JSON `null` (or an omitted field with `#[serde(default)]`) as
+/// `T::default()`.
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Assistant message returned inside a non-streaming `/chat/completions`
+/// choice. Servers with a reasoning parser (llama-server, vLLM) put thinking
+/// text in `reasoning_content` and may send `content` as `""` or `null` when a
+/// reply ends before producing answer text.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ResponseMessage {
+    pub role: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub content: String,
+    /// Reasoning/thinking content from reasoning models (e.g., Qwen3, DeepSeek-R1).
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
+}
+
 // Response types
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatCompletionResponse {
@@ -336,7 +360,7 @@ pub struct ChatCompletionResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Choice {
     pub index: u32,
-    pub message: Message,
+    pub message: ResponseMessage,
     pub finish_reason: Option<String>,
 }
 
@@ -2714,5 +2738,54 @@ mod tests {
             normalize_model_name("Claude_3_5_Sonnet"),
             "claude-3-5-sonnet"
         );
+    }
+
+    #[test]
+    fn chat_completion_response_preserves_reasoning_content_and_handles_null_content() {
+        let with_null_content = r#"{
+            "id": "x", "object": "chat.completion", "created": 0, "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": null, "reasoning_content": "still thinking..."},
+                "finish_reason": "length"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 100, "total_tokens": 110}
+        }"#;
+        let resp: ChatCompletionResponse = serde_json::from_str(with_null_content).unwrap();
+        assert_eq!(resp.choices[0].finish_reason.as_deref(), Some("length"));
+        assert_eq!(resp.choices[0].message.content, "");
+        assert_eq!(
+            resp.choices[0].message.reasoning_content.as_deref(),
+            Some("still thinking...")
+        );
+
+        let with_both = r#"{
+            "id": "x", "object": "chat.completion", "created": 0, "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "The answer is (A).", "reasoning_content": "Step 1."},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
+        }"#;
+        let resp: ChatCompletionResponse = serde_json::from_str(with_both).unwrap();
+        assert_eq!(resp.choices[0].message.content, "The answer is (A).");
+        assert_eq!(
+            resp.choices[0].message.reasoning_content.as_deref(),
+            Some("Step 1.")
+        );
+
+        let without_reasoning = r#"{
+            "id": "x", "object": "chat.completion", "created": 0, "model": "m",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        }"#;
+        let resp: ChatCompletionResponse = serde_json::from_str(without_reasoning).unwrap();
+        assert_eq!(resp.choices[0].message.content, "hi");
+        assert_eq!(resp.choices[0].message.reasoning_content, None);
     }
 }
