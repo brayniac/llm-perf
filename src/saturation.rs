@@ -6,7 +6,7 @@
 use crate::config::{SaturationConfig, SloPercentiles};
 use crate::metrics;
 
-use metriken::HistogramGroup;
+use metriken::CounterHistogramGroup;
 use metriken::histogram::Histogram;
 use serde::Serialize;
 use std::time::Instant;
@@ -384,8 +384,8 @@ fn check_percentile_slo(
     None
 }
 
-/// Merge all histograms in a HistogramGroup into a single Histogram.
-fn merge_histogram_group(group: &HistogramGroup) -> Option<Histogram> {
+/// Merge all histograms in a CounterHistogramGroup into a single Histogram.
+fn merge_histogram_group(group: &CounterHistogramGroup) -> Option<Histogram> {
     let histograms = group.load_all()?;
     let mut merged: Option<Histogram> = None;
     for h in histograms {

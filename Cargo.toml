@@ -1,6 +1,6 @@
 [package]
 name = "llm-perf"
-version = "0.1.26-alpha.0"
+version = "0.1.26-alpha.1"
 edition = "2024"
 authors = ["Brian Martin <brayniac@gmail.com>"]
 description = "A benchmarking tool for OpenAI-compatible LLM servers"
@@ -23,15 +23,13 @@ humantime = "2.1"
 log = "0.4"
 # metriken-core declares `links`, so the build holds one metriken-core: every
 # metriken crate moves together (core 0.3 here).
-metriken = "0.11.3"
+metriken = "0.11.8"
 # `stream-tokio`: the `/metrics/stream` route and its body as a tokio stream
 # (src/admin.rs).
-metriken-exposition = { version = "0.23.2", features = ["json", "msgpack", "stream", "stream-tokio"] }
-# The msgpack-to-parquet conversion behind `[metrics] output` (src/snapshot.rs).
-metriken-storage = { version = "0.3.2", default-features = false, features = ["convert"] }
+metriken-exposition = { version = "0.28.0", features = ["json", "msgpack", "stream", "stream-tokio"] }
 # Records the run into a `.dendro` in process (src/recording.rs): the server
 # under test over HTTP (`http`, default) and llm-perf's registry (`registry`).
-metriken-recorder = { version = "0.3.1", features = ["registry"] }
+metriken-recorder = { version = "0.17.0", features = ["registry"] }
 libc = "0.2"
 num_cpus = "1.16"
 # Codecs for the downloaded dataset files (src/dataset.rs,
@@ -75,14 +73,14 @@ tar = "0.4.46"
 # Decode `/metrics/stream` in the admin tests: dendro's frame reader, and the
 # group row payload the frames carry. Both are already in the graph through
 # metriken-exposition's `stream` feature.
-dendro = { version = "0.5.1", default-features = false }
+dendro = { version = "0.8.3", default-features = false }
 # The unit systems and histogram views the Rezolus viewer recognises, to
 # validate the KPI template (src/template.rs). Rezolus takes both from this
 # crate since iopsystems/rezolus#1644.
-metriken-charts = "0.1.0"
-metriken-model = "0.1.1"
+metriken-charts = "0.1.8"
+metriken-model = "0.3.0"
 # Open the run's archive in the recording tests (`DendroCatalog`).
-metriken-storage = { version = "0.3.2", default-features = false, features = ["archive"] }
+metriken-storage = { version = "0.15.1", default-features = false, features = ["archive"] }
 mockito = "1.2"
 pretty_assertions = "1.4"
 

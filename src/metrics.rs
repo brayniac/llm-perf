@@ -1,4 +1,6 @@
-use metriken::{AtomicHistogram, Counter, CounterGroup, Gauge, HistogramGroup, LazyGauge, metric};
+use metriken::{
+    AtomicCounterHistogram, Counter, CounterGroup, CounterHistogramGroup, Gauge, LazyGauge, metric,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -124,7 +126,7 @@ pub static STREAMED_CONTENT_CHUNKS: Counter = Counter::new();
 pub static TTFT_FALLBACK_REQUESTS: Counter = Counter::new();
 
 #[metric(name = "conversation_latency", metadata = { unit = "nanoseconds" })]
-pub static CONVERSATION_LATENCY: AtomicHistogram = AtomicHistogram::new(7, 64);
+pub static CONVERSATION_LATENCY: AtomicCounterHistogram = AtomicCounterHistogram::new(7, 64);
 
 // Latency metrics (in nanoseconds)
 // Histogram parameters: (grouping_power=7, max_value_power=64)
@@ -145,35 +147,35 @@ pub const PHASE_COUNT: usize = 2;
 
 // TTFT — first token of any kind (prefill latency), context-size bucketed
 #[metric(name = "ttft", metadata = { unit = "nanoseconds" })]
-pub static TTFT: HistogramGroup = HistogramGroup::new(CTX_COUNT, 7, 64);
+pub static TTFT: CounterHistogramGroup = CounterHistogramGroup::new(CTX_COUNT, 7, 64);
 
 // TTFT content — first visible content token (user-perceived latency), context-size bucketed
 #[metric(name = "ttft_content", metadata = { unit = "nanoseconds" })]
-pub static TTFT_CONTENT: HistogramGroup = HistogramGroup::new(CTX_COUNT, 7, 64);
+pub static TTFT_CONTENT: CounterHistogramGroup = CounterHistogramGroup::new(CTX_COUNT, 7, 64);
 
 #[metric(name = "request_latency", metadata = { unit = "nanoseconds" })]
-pub static REQUEST_LATENCY: AtomicHistogram = AtomicHistogram::new(7, 64);
+pub static REQUEST_LATENCY: AtomicCounterHistogram = AtomicCounterHistogram::new(7, 64);
 
 // Schedule slip — in QPS (open-loop) mode, the delay between a request's scheduled
 // arrival and when it was actually sent (i.e. time spent waiting for an in-flight
 // slot). Near zero means the generator kept up; a growing distribution means the
 // run was effectively closed-loop and latency percentiles include real queueing.
 #[metric(name = "schedule_slip", metadata = { unit = "nanoseconds" })]
-pub static SCHEDULE_SLIP: AtomicHistogram = AtomicHistogram::new(7, 64);
+pub static SCHEDULE_SLIP: AtomicCounterHistogram = AtomicCounterHistogram::new(7, 64);
 
 // TPOT — per phase
 #[metric(name = "tpot", metadata = { unit = "nanoseconds" })]
-pub static TPOT: HistogramGroup = HistogramGroup::new(PHASE_COUNT, 7, 64);
+pub static TPOT: CounterHistogramGroup = CounterHistogramGroup::new(PHASE_COUNT, 7, 64);
 
 // Think duration — time from first reasoning token to first content token
 #[metric(name = "think_duration", metadata = { unit = "nanoseconds" })]
-pub static THINK_DURATION: AtomicHistogram = AtomicHistogram::new(7, 64);
+pub static THINK_DURATION: AtomicCounterHistogram = AtomicCounterHistogram::new(7, 64);
 
 // ITL — per phase × context size
 // Layout: [reasoning_small..reasoning_xxlarge, content_small..content_xxlarge]
 pub const ITL_ENTRIES: usize = PHASE_COUNT * CTX_COUNT;
 #[metric(name = "itl", metadata = { unit = "nanoseconds" })]
-pub static ITL: HistogramGroup = HistogramGroup::new(ITL_ENTRIES, 7, 64);
+pub static ITL: CounterHistogramGroup = CounterHistogramGroup::new(ITL_ENTRIES, 7, 64);
 
 // Cache outcome counters — indexed by expected×actual behavior
 pub const CACHE_HIT_CONFIRMED: usize = 0; // expected hit, actual hit
@@ -189,7 +191,7 @@ pub const CACHE_EXPECTED_HIT_IDX: usize = 0;
 pub const CACHE_EXPECTED_MISS_IDX: usize = 1;
 
 #[metric(name = "ttft_by_cache", metadata = { unit = "nanoseconds" })]
-pub static TTFT_BY_CACHE: HistogramGroup = HistogramGroup::new(2, 7, 64);
+pub static TTFT_BY_CACHE: CounterHistogramGroup = CounterHistogramGroup::new(2, 7, 64);
 
 // Replay: prompt tokens and cached prompt tokens the server reported.
 pub const REPLAY_REUSE_PROMPT: usize = 0;
@@ -201,7 +203,7 @@ pub static REPLAY_REUSE: CounterGroup = CounterGroup::new(2);
 /// Per non-warmup call whose traced reuse is > 0: 1000 * cached / prompt
 /// tokens, as the server reported them.
 #[metric(name = "replay_cached_permille")]
-pub static REPLAY_CACHED_PERMILLE: AtomicHistogram = AtomicHistogram::new(7, 64);
+pub static REPLAY_CACHED_PERMILLE: AtomicCounterHistogram = AtomicCounterHistogram::new(7, 64);
 
 pub const REPLAY_SESSION_STARTED: usize = 0;
 pub const REPLAY_SESSION_COMPLETED: usize = 1;
@@ -630,7 +632,7 @@ mod tests {
                 );
             }
         }
-        let histograms: [(&str, &HistogramGroup); 5] = [
+        let histograms: [(&str, &CounterHistogramGroup); 5] = [
             ("ttft", &TTFT),
             ("ttft_content", &TTFT_CONTENT),
             ("tpot", &TPOT),
