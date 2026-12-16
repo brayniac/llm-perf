@@ -115,7 +115,9 @@ pub async fn capture_snapshots(config: Config) -> Result<()> {
 /// Writes standalone Parquet directly over `arrow` and `parquet` rather than
 /// through `metriken_storage::convert::MsgpackToArchive`, which writes a
 /// `.dendro` SQLite archive (handled by [`crate::recording`] when `[metrics]
-/// output` ends in `.dendro`).
+/// output` ends in `.dendro`). Emits counters, gauges, and counting
+/// histograms (the metric kinds `llm-perf` registers; `gauge_histograms` are
+/// not emitted).
 fn convert_msgpack_to_parquet(
     input: &Path,
     output: &Path,
@@ -209,11 +211,17 @@ fn convert_msgpack_to_parquet(
         })
         .collect();
 
+    let max_batch_size = batch_size.unwrap_or(DEFAULT_MAX_BATCH_SIZE);
+    anyhow::ensure!(
+        max_batch_size > 0,
+        "parquet batch_size must be greater than zero"
+    );
+
     let schema = Arc::new(Schema::new(fields));
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
         .set_key_value_metadata(Some(kv_metadata))
-        .set_max_row_group_row_count(Some(batch_size.unwrap_or(DEFAULT_MAX_BATCH_SIZE)))
+        .set_max_row_group_row_count(Some(max_batch_size))
         .build();
 
     let out_file = std::fs::File::create(output)
@@ -629,5 +637,11 @@ mod tests {
         for rg in 0..3 {
             assert_eq!(builder_b1.metadata().row_group(rg).num_rows(), 1);
         }
+
+        // batch_size = Some(0) returns an error instead of panicking inside parquet
+        let out_zero = dir.path().join("zero.parquet");
+        let err = convert_msgpack_to_parquet(&staged, &out_zero, Some(0)).unwrap_err();
+        assert!(err.to_string().contains("batch_size"), "{err}");
+        assert!(!out_zero.exists());
     }
 }

@@ -11,12 +11,12 @@ All notable changes to this project will be documented in this file.
 
 ### Changes
 
-- `.dendro` recordings now use dendro schema 5 (was schema 4 in v0.1.21 to v0.1.25); readers on `dendro` 0.5.1 or earlier (`metriken-storage` 0.3.2 or earlier) open only schema 4 and refuse schema 5 archives. Remote server recordings in `.dendro` archives now also carry an `endpoint` label naming the scraped or streamed URL alongside `role` and `source`. Standalone parquet output written at exit (`[metrics] output` not ending in `.dendro`) is unchanged.
+- `.dendro` recordings now use dendro schema 5 (was schema 4 in v0.1.21 to v0.1.25); readers on `dendro` 0.5.1 or earlier (`metriken-storage` 0.3.2 or earlier) open only schema 4 and refuse schema 5 archives. Remote server recordings in `.dendro` archives now also carry an `endpoint` label naming the scraped or streamed URL alongside `role` and `source`. Standalone parquet output written at exit (`[metrics] output` not ending in `.dendro`) is unchanged. (brayniac/llm-perf#15)
 
 ### Security
 
-- Bump `libsqlite3-sys` 0.38.2 -> 0.39.1 (RUSTSEC-2026-0459 / CVE-2026-119375) through `metriken` 0.11.8, `metriken-exposition` 0.28.0, `metriken-recorder` 0.17.0, `metriken-storage` 0.15.1, `dendro` 0.8.3, and `rusqlite` 0.41.1, and remove the `RUSTSEC-2026-0459` ignore from `.cargo/audit.toml`.
-- Bump `parquet` 60.1.0 -> 60.2.0 (unsound: RUSTSEC-2026-0595) with `arrow` 60.1.0 -> 60.2.0, for this repository's builds and shipped binaries.
+- Bump `libsqlite3-sys` 0.38.2 -> 0.39.1 (RUSTSEC-2026-0459 / CVE-2026-119375) through `metriken` 0.11.8, `metriken-exposition` 0.28.0, `metriken-recorder` 0.17.0, `metriken-storage` 0.15.1, `dendro` 0.8.3, and `rusqlite` 0.41.1, and remove the `RUSTSEC-2026-0459` ignore from `.cargo/audit.toml`. (brayniac/llm-perf#15)
+- Bump `parquet` 60.1.0 -> 60.2.0 (unsound: RUSTSEC-2026-0595) with `arrow` 60.1.0 -> 60.2.0, for this repository's builds and shipped binaries. (brayniac/llm-perf#15)
 
 ## [0.1.25] - 2026-12-15
 
