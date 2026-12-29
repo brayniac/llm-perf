@@ -73,9 +73,25 @@ fn chat_and_raw_reports_agree_with_0_1_22() {
         let old: serde_json::Value =
             serde_json::from_str(&golden(&format!("golden-0.1.22-{mode}.json"))).unwrap();
         let mut new: serde_json::Value = serde_json::from_str(&report(mode)).unwrap();
-        // The one key added since 0.1.22.
+        // The keys added since 0.1.22.
         assert!(new["censored_mass_mean"].is_f64(), "{mode}: {new}");
-        new.as_object_mut().unwrap().remove("censored_mass_mean");
+        let top = new.as_object_mut().unwrap();
+        top.remove("censored_mass_mean");
+        for k in [
+            "top1_positions",
+            "top1_flips",
+            "top1_flip_rate",
+            "top1_positions_unavailable",
+            "top1_positions_by_token",
+        ] {
+            assert!(top.remove(k).is_some(), "{mode}: no {k}");
+        }
+        for p in top["per_prompt"].as_array_mut().unwrap() {
+            let p = p.as_object_mut().unwrap();
+            for k in ["top1_positions", "top1_flips", "top1_flip_rate"] {
+                assert!(p.remove(k).is_some(), "{mode}: no per_prompt {k}");
+            }
+        }
         let mut diffs = Vec::new();
         diff(mode, &old, &new, &mut diffs);
         assert!(diffs.is_empty(), "{mode}: {diffs:#?}");
@@ -124,6 +140,29 @@ fn json_reports_carry_per_prompt_in_every_mode() {
             assert!(p["prompt_index"].is_u64(), "{mode}: {p}");
             assert!(p["mean_kl"].is_f64(), "{mode}: {p}");
         }
+    }
+}
+
+/// The top-1 flip counts on the fixtures, checked against the captures with
+/// a separate script: chat flips at prompt 0 (`<think>` vs an empty token)
+/// and twice at prompt 1; raw flips twice at prompt 5, once between ids 238
+/// and 246, which both decode to U+FFFD and so differ only by id.
+#[test]
+fn top1_flips_on_the_fixtures() {
+    for (mode, positions, flips) in [("chat", 8, 3), ("raw", 11, 2), ("forced", 16, 0)] {
+        let r: serde_json::Value = serde_json::from_str(&report(mode)).unwrap();
+        assert_eq!(r["top1_positions"], positions, "{mode}");
+        assert_eq!(r["top1_flips"], flips, "{mode}");
+        assert_eq!(r["top1_positions_unavailable"], 0, "{mode}");
+        assert_eq!(r["top1_positions_by_token"], 0, "{mode}");
+        assert_eq!(r["num_positions_compared"], positions, "{mode}");
+        let per: u64 = r["per_prompt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["top1_flips"].as_u64().unwrap())
+            .sum();
+        assert_eq!(per, flips, "{mode}");
     }
 }
 

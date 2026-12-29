@@ -47,8 +47,8 @@ those endpoints return entries of the same shape as `/chat/completions`.
 
   and the same for `raw`. 0.1.22 sums in `HashMap` order, so another run
   of it can differ from these files in the last bits. The test allows 1e-9
-  relative plus 1e-15 absolute and requires `censored_mass_mean` to be the
-  only added key.
+  relative plus 1e-15 absolute and allows only the keys added since:
+  `censored_mass_mean` and the `top1_*` keys (top level and `per_prompt`).
 - `golden-{chat,raw,forced}.json`: the current report on each pair, written
   on macOS arm64. The test requires three runs on one machine to be
   byte-identical, and each report to match its golden within 1e-9 relative
@@ -56,6 +56,8 @@ those endpoints return entries of the same shape as `/chat/completions`.
   platforms differ in the last bits. Regenerate with the current build's `llm-perf
   kl-divergence <mode>-baseline.jsonl <mode>-candidate.jsonl --format json
   --output golden-<mode>.json` after a deliberate change to the report.
+  The `top1_*` keys were added to these files by hand, leaving the other
+  values as written on macOS.
 
 ## Cross-check with klmath.py
 

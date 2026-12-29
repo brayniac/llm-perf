@@ -500,7 +500,7 @@ impl Top1Counts {
     }
 
     fn rate(&self) -> Option<f64> {
-        (self.positions > 0).then(|| self.flips as f64 / self.positions as f64)
+        (self.positions > 0).then_some(self.flips as f64 / self.positions as f64)
     }
 }
 
