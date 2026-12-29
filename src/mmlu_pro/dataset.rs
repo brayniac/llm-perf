@@ -262,13 +262,17 @@ fn largest_remainder(sizes: &[usize], total: usize) -> Vec<usize> {
 /// The algorithm (rule [`SEEDED_RULE`]); changing any step changes the
 /// questions a seed selects:
 ///
-/// 1. Group the questions by source ([`source_of`]: `src` up to the first
+/// 1. Group the questions by source (`src` up to the first
 ///    `-`), groups in byte order of the source name. Split `size` over the
-///    sources with [`largest_remainder`].
+///    sources by largest remainder: each gets `floor(count * size / total)`,
+///    and the questions left go one each to the largest remainders
+///    `count * size mod total`, ties to the group that sorts first.
 /// 2. Within each source, group by the full `src`, in byte order, and split
 ///    the source's count over those strata the same way.
 /// 3. Within each stratum, order the questions by
-///    `splitmix64(splitmix64(seed) ^ question_id)`, then by question id, and
+///    `splitmix64(splitmix64(seed) ^ question_id)` (SplitMix64's output
+///    function, `question_id` taken as a two's-complement `u64`), then by
+///    question id, and
 ///    take the stratum's count from the front.
 /// 4. Return the selected questions sorted by question id.
 ///
