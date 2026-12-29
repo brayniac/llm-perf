@@ -588,7 +588,7 @@ const RUN_CONFIG_FILE: &str = "run_config.json";
 /// - Saved results and a `run_config.json` that differs: refuse to resume.
 /// - Saved results and no `run_config.json` (written by an older llm-perf):
 ///   they cannot be checked; warn and proceed. With a subset seed, refuse:
-///   such a release took the first questions of each category.
+///   which questions the saved results cover is unknown.
 /// - No saved results: write this run's settings, replacing any
 ///   `run_config.json` left by a run that failed before saving a result.
 fn check_and_write_run_config(config: &Config, model: &str, output_dir: &Path) -> Result<()> {
@@ -630,10 +630,10 @@ fn check_and_write_run_config(config: &Config, model: &str, output_dir: &Path) -
     if has_results {
         if config.load.subset_seed.is_some() {
             anyhow::bail!(
-                "{} holds saved results but no {RUN_CONFIG_FILE}, so they are from an \
-                 llm-perf without subset seeds, and resuming with one would mix two \
-                 question subsets into one score. Use a fresh output directory (move \
-                 or delete {}).",
+                "{} holds saved results but no {RUN_CONFIG_FILE}, so their question \
+                 subset is unknown, and resuming with a subset seed could mix two \
+                 subsets into one score. Use a fresh output directory (move or \
+                 delete {}).",
                 output_dir.display(),
                 output_dir.display()
             );
@@ -1851,6 +1851,23 @@ mod tests {
             let result = run(&seeded(&server, Some(42)), dir.path()).await.unwrap();
             none.assert_async().await;
             assert_eq!(result.category_stats[CATEGORY].correct, 2);
+        }
+
+        /// 0.07 * 3.0 is 0.21000000000000002. serde_json reads it back as
+        /// 0.21 unless its `float_roundtrip` feature is on.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn seeded_resume_accepts_a_subset_with_a_long_decimal_form() {
+            let mut server = Server::new_async().await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = seeded(&server, Some(42));
+            c.load.subset = 0.07 * 3.0;
+            let gen_calls = mock_any(&mut server, "/v1/completions", 2).await;
+            run(&c, dir.path()).await.unwrap();
+            gen_calls.assert_async().await;
+
+            let none = mock_any(&mut server, "/v1/completions", 0).await;
+            run(&c, dir.path()).await.unwrap();
+            none.assert_async().await;
         }
 
         #[tokio::test(flavor = "multi_thread")]

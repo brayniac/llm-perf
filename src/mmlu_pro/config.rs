@@ -200,6 +200,19 @@ base_url = "http://localhost:8080/v1"
     }
 
     #[test]
+    fn subset_seed_is_optional_and_selects_the_seeded_rule() {
+        use crate::mmlu_pro::dataset::SubsetSelection;
+
+        let config: Config = toml::from_str(MINIMAL).unwrap();
+        assert_eq!(config.load.subset_selection(), SubsetSelection::First);
+
+        let toml = MINIMAL.replace("[load]", "[load]\nsubset_seed = 42");
+        let config: Config = toml::from_str(&toml).unwrap();
+        assert_eq!(config.load.subset_seed, Some(42));
+        assert_eq!(config.load.subset_selection(), SubsetSelection::Seeded(42));
+    }
+
+    #[test]
     fn unknown_mode_is_rejected() {
         let toml = MINIMAL.replace("[inference]", "[inference]\nmode = \"raw\"");
         assert!(toml::from_str::<Config>(&toml).is_err());

@@ -417,7 +417,7 @@ fn generate_json_report(
         "elapsed_seconds": round2(elapsed.as_secs_f64()),
     });
 
-    // Only seeded runs add these, so an unseeded report is unchanged.
+    // Written for seeded runs only.
     if let Some(seed) = config.load.subset_seed {
         report["config"]["subset_selection"] =
             serde_json::json!(config.load.subset_selection().rule());

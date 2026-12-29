@@ -74,8 +74,13 @@ fn load_parquet(path: &PathBuf) -> Result<Vec<Question>> {
         let category_col = batch
             .column_by_name("category")
             .context("missing category column")?;
-        // Optional: a file without `src` loads with every `src` empty.
-        let src_col = batch.column_by_name("src");
+        // Optional: a file without `src` loads with every `src` empty. The
+        // cast accepts any string encoding, such as a dictionary.
+        let src_col = batch
+            .column_by_name("src")
+            .map(|c| arrow::compute::cast(c, &arrow::datatypes::DataType::Utf8))
+            .transpose()
+            .context("src column cannot be read as strings")?;
 
         let question_ids = question_id_col.as_primitive::<arrow::datatypes::Int64Type>();
         let question_strings = question_col
@@ -212,9 +217,10 @@ fn apply_subset(
     result
 }
 
-/// SplitMix64's output function (Steele, Lea and Flood, 2014). Written out
-/// here, not taken from a crate, so a dependency upgrade cannot change which
-/// questions a seed selects.
+/// The output of one SplitMix64 step from state `x` (Steele, Lea and Flood,
+/// 2014): add `0x9E3779B97F4A7C15`, then mix. Written out here, not taken from
+/// a crate, so a dependency upgrade cannot change which questions a seed
+/// selects.
 fn splitmix64(x: u64) -> u64 {
     let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -262,18 +268,18 @@ fn largest_remainder(sizes: &[usize], total: usize) -> Vec<usize> {
 /// The algorithm (rule [`SEEDED_RULE`]); changing any step changes the
 /// questions a seed selects:
 ///
-/// 1. Group the questions by source (`src` up to the first
-///    `-`), groups in byte order of the source name. Split `size` over the
-///    sources by largest remainder: each gets `floor(count * size / total)`,
-///    and the questions left go one each to the largest remainders
-///    `count * size mod total`, ties to the group that sorts first.
+/// 1. Group the questions by source (`src` up to the first `-`), groups in
+///    byte order of the source name. Split `size` over the sources by largest
+///    remainder: each gets `floor(count * size / total)`, and the questions
+///    left go one each to the largest remainders `count * size mod total`,
+///    ties to the group that sorts first.
 /// 2. Within each source, group by the full `src`, in byte order, and split
 ///    the source's count over those strata the same way.
 /// 3. Within each stratum, order the questions by
-///    `splitmix64(splitmix64(seed) ^ question_id)` (SplitMix64's output
-///    function, `question_id` taken as a two's-complement `u64`), then by
-///    question id, and
-///    take the stratum's count from the front.
+///    `splitmix64(splitmix64(seed) ^ question_id)`, then by question id, and
+///    take the stratum's count from the front. `splitmix64(x)` is the output
+///    of one SplitMix64 step from state `x`: add `0x9E3779B97F4A7C15`, then
+///    mix. `question_id` is taken as a two's-complement `u64`.
 /// 4. Return the selected questions sorted by question id.
 ///
 /// No step depends on the order of the input, on `HashMap` iteration or on a
@@ -327,6 +333,13 @@ pub async fn load_mmlu_pro(
 
     let test_questions = load_parquet(&test_path)?;
     let val_questions = load_parquet(&val_path)?;
+
+    if selection.seed().is_some() && test_questions.iter().all(|q| q.src.is_empty()) {
+        eprintln!(
+            "Warning: no question in the dataset has a `src`, so the seeded subset is \
+             not stratified by source."
+        );
+    }
 
     let test_grouped = group_by_category(test_questions);
     let val_grouped = group_by_category(val_questions);
@@ -505,6 +518,35 @@ mod tests {
         assert!(without.iter().all(|q| q.src.is_empty()));
     }
 
+    #[test]
+    fn src_is_read_from_a_dictionary_column() {
+        let file = write_rows(&[(1, "math", None), (2, "math", None)], false);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file.reopen().unwrap())
+            .unwrap()
+            .build()
+            .unwrap();
+        let batch = reader.into_iter().next().unwrap().unwrap();
+        let src: arrow::array::DictionaryArray<arrow::datatypes::Int32Type> =
+            vec![Some("stemez-Math"), None].into_iter().collect();
+        let mut columns: Vec<(String, arrow::array::ArrayRef)> = batch
+            .schema()
+            .fields()
+            .iter()
+            .zip(batch.columns())
+            .map(|(f, c)| (f.name().clone(), c.clone()))
+            .collect();
+        columns.push(("src".to_string(), Arc::new(src)));
+        let batch = RecordBatch::try_from_iter(columns).unwrap();
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let mut writer = ArrowWriter::try_new(out.reopen().unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+
+        let questions = load_parquet(&out.path().to_path_buf()).unwrap();
+        assert_eq!(questions[0].src, "stemez-Math");
+        assert_eq!(questions[1].src, "");
+    }
+
     /// The questions seed 42 selects at 0.05 are pinned: a change to the
     /// algorithm, the platform or a dependency that selects others fails
     /// here. Reordering the file's rows changes nothing.
@@ -571,7 +613,7 @@ mod tests {
                 }
             }
         }
-        // The unseeded subset at 0.05 is all original MMLU: the bias this fixes.
+        // Unseeded, every psychology question at 0.05 is original MMLU.
         let first = apply_subset(data, 0.05, SubsetSelection::First);
         assert!(
             first["psychology"]

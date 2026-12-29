@@ -44,10 +44,11 @@ subset = 1.0
 # Unset: the subset is the first questions of each category in file order. The
 # file is ordered by source, so such a subset does not represent its category.
 # Set: a random sample with this seed, stratified by each question's `src`, so
-# each source's share matches the full category. The same seed selects the
-# same questions on any platform and release that records the same rule
-# (report.json config.subset_selection). With subset = 1.0 every question is
-# selected either way. Overridden by --subset-seed.
+# each source's count is within one question of its share of the full category.
+# The same seed selects the same questions on any platform and release that
+# records the same rule (report.json config.subset_selection). With
+# subset = 1.0 every question is selected either way. In this file the largest
+# seed is 9223372036854775807. Overridden by --subset-seed.
 # subset_seed = 42
 concurrent_requests = 16
 

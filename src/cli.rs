@@ -249,4 +249,21 @@ mod tests {
     fn mmlu_pro_mode_flag_rejects_unknown_values() {
         assert!(mmlu_mode(&["--mode", "raw"]).is_err());
     }
+
+    #[test]
+    fn mmlu_pro_subset_seed_flag_takes_any_u64() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["llm-perf", "mmlu-pro", "config.toml"];
+            argv.extend_from_slice(args);
+            match Cli::try_parse_from(argv).unwrap().command {
+                Command::MmluPro { subset_seed, .. } => subset_seed,
+                other => panic!("parsed as {other:?}"),
+            }
+        };
+        assert_eq!(parse(&[]), None);
+        assert_eq!(
+            parse(&["--subset-seed", "18446744073709551615"]),
+            Some(u64::MAX)
+        );
+    }
 }
