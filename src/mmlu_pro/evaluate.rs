@@ -587,7 +587,8 @@ const RUN_CONFIG_FILE: &str = "run_config.json";
 ///
 /// - Saved results and a `run_config.json` that differs: refuse to resume.
 /// - Saved results and no `run_config.json` (written by an older llm-perf):
-///   they cannot be checked; warn and proceed.
+///   they cannot be checked; warn and proceed. With a subset seed, refuse:
+///   such a release took the first questions of each category.
 /// - No saved results: write this run's settings, replacing any
 ///   `run_config.json` left by a run that failed before saving a result.
 fn check_and_write_run_config(config: &Config, model: &str, output_dir: &Path) -> Result<()> {
@@ -627,6 +628,16 @@ fn check_and_write_run_config(config: &Config, model: &str, output_dir: &Path) -
         return Ok(());
     }
     if has_results {
+        if config.load.subset_seed.is_some() {
+            anyhow::bail!(
+                "{} holds saved results but no {RUN_CONFIG_FILE}, so they are from an \
+                 llm-perf without subset seeds, and resuming with one would mix two \
+                 question subsets into one score. Use a fresh output directory (move \
+                 or delete {}).",
+                output_dir.display(),
+                output_dir.display()
+            );
+        }
         eprintln!(
             "Warning: {} has results but no {RUN_CONFIG_FILE} (written by an older \
              llm-perf), so they cannot be checked against this run's settings. \
@@ -1914,6 +1925,16 @@ mod tests {
                 .expect("a seeded run over unseeded results must fail")
                 .to_string();
             assert!(msg.contains("subset_seed: saved unset, now 1"), "{msg}");
+
+            // Results from a release that wrote no run_config.json.
+            std::fs::remove_file(&path).unwrap();
+            let msg = run(&seeded(&server, Some(1)), dir.path())
+                .await
+                .err()
+                .expect("a seeded run over results without settings must fail")
+                .to_string();
+            assert!(msg.contains("no run_config.json"), "{msg}");
+            assert!(!path.exists());
             none.assert_async().await;
         }
 
