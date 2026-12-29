@@ -116,6 +116,11 @@ pub struct LoadConfig {
     pub categories: Vec<String>,
     #[serde(default = "default_subset")]
     pub subset: f64,
+    /// With a seed, `subset` takes a seeded random sample of each category,
+    /// stratified by the question's `src`, instead of the first questions in
+    /// file order. See `dataset::select_seeded`.
+    #[serde(default)]
+    pub subset_seed: Option<u64>,
     #[serde(default = "default_concurrent_requests")]
     pub concurrent_requests: usize,
 }
@@ -138,6 +143,12 @@ pub struct LogConfig {
     pub verbosity: u8,
     #[serde(default)]
     pub log_prompt: bool,
+}
+
+impl LoadConfig {
+    pub fn subset_selection(&self) -> crate::mmlu_pro::dataset::SubsetSelection {
+        crate::mmlu_pro::dataset::SubsetSelection::from_seed(self.subset_seed)
+    }
 }
 
 impl Config {
@@ -186,6 +197,19 @@ base_url = "http://localhost:8080/v1"
         let toml = MINIMAL.replace("[inference]", "[inference]\nmax_context_tokens = 2048");
         let config: Config = toml::from_str(&toml).unwrap();
         assert_eq!(config.inference.max_context_tokens, Some(2048));
+    }
+
+    #[test]
+    fn subset_seed_is_optional_and_selects_the_seeded_rule() {
+        use crate::mmlu_pro::dataset::SubsetSelection;
+
+        let config: Config = toml::from_str(MINIMAL).unwrap();
+        assert_eq!(config.load.subset_selection(), SubsetSelection::First);
+
+        let toml = MINIMAL.replace("[load]", "[load]\nsubset_seed = 42");
+        let config: Config = toml::from_str(&toml).unwrap();
+        assert_eq!(config.load.subset_seed, Some(42));
+        assert_eq!(config.load.subset_selection(), SubsetSelection::Seeded(42));
     }
 
     #[test]

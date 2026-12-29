@@ -13,6 +13,7 @@ use crate::client::{
 
 use super::config::{Config, PromptMode};
 use super::dataset::Question;
+use super::dataset::SubsetSelection;
 use super::extract::{answer_text, extract_answer};
 use super::fit::{ShotFit, fit_shots};
 use super::prompt::{build_completion_prompt, build_messages};
@@ -485,6 +486,21 @@ struct RunConfig {
     /// release that sent "Question:" in both modes.
     #[serde(default = "question_stop")]
     stop: Vec<String>,
+    /// `SubsetSelection::rule`. A file without this field is from a release
+    /// that always took the first questions of each category.
+    #[serde(default = "first_rule")]
+    subset_selection: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subset_seed: Option<u64>,
+    /// `load.subset`, recorded only for a seeded selection. An unseeded subset
+    /// is the first questions of each category, so a larger one on resume
+    /// keeps the saved results; seeded subsets of two sizes need not nest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subset: Option<f64>,
+}
+
+fn first_rule() -> String {
+    SubsetSelection::First.rule().to_string()
 }
 
 impl RunConfig {
@@ -502,6 +518,9 @@ impl RunConfig {
             presence_penalty: inf.presence_penalty,
             system_prompt: inf.system_prompt.clone(),
             stop: stop_strings(inf.mode),
+            subset_selection: config.load.subset_selection().rule().to_string(),
+            subset_seed: config.load.subset_seed,
+            subset: config.load.subset_seed.map(|_| config.load.subset),
         }
     }
 
@@ -522,6 +541,17 @@ impl RunConfig {
             ("frequency_penalty", self.frequency_penalty.to_string()),
             ("presence_penalty", self.presence_penalty.to_string()),
             ("stop", format!("{:?}", self.stop)),
+            ("subset_selection", self.subset_selection.clone()),
+            (
+                "subset_seed",
+                self.subset_seed
+                    .map_or_else(|| "unset".to_string(), |s| s.to_string()),
+            ),
+            (
+                "subset",
+                self.subset
+                    .map_or_else(|| "not recorded".to_string(), |s| s.to_string()),
+            ),
         ]
     }
 
@@ -557,7 +587,8 @@ const RUN_CONFIG_FILE: &str = "run_config.json";
 ///
 /// - Saved results and a `run_config.json` that differs: refuse to resume.
 /// - Saved results and no `run_config.json` (written by an older llm-perf):
-///   they cannot be checked; warn and proceed.
+///   they cannot be checked; warn and proceed. With a subset seed, refuse:
+///   which questions the saved results cover is unknown.
 /// - No saved results: write this run's settings, replacing any
 ///   `run_config.json` left by a run that failed before saving a result.
 fn check_and_write_run_config(config: &Config, model: &str, output_dir: &Path) -> Result<()> {
@@ -597,6 +628,16 @@ fn check_and_write_run_config(config: &Config, model: &str, output_dir: &Path) -
         return Ok(());
     }
     if has_results {
+        if config.load.subset_seed.is_some() {
+            anyhow::bail!(
+                "{} holds saved results but no {RUN_CONFIG_FILE}, so their question \
+                 subset is unknown, and resuming with a subset seed could mix two \
+                 subsets into one score. Use a fresh output directory (move or \
+                 delete {}).",
+                output_dir.display(),
+                output_dir.display()
+            );
+        }
         eprintln!(
             "Warning: {} has results but no {RUN_CONFIG_FILE} (written by an older \
              llm-perf), so they cannot be checked against this run's settings. \
@@ -1454,6 +1495,7 @@ mod tests {
                 answer_index: 0,
                 cot_content: cot.to_string(),
                 category: CATEGORY.to_string(),
+                src: String::new(),
             }
         }
 
@@ -1778,6 +1820,139 @@ mod tests {
             assert!(msg.contains("mode: saved completion, now chat"), "{msg}");
             assert!(msg.contains("fresh output directory"), "{msg}");
             chat.assert_async().await;
+        }
+
+        fn seeded(server: &ServerGuard, seed: Option<u64>) -> Config {
+            let mut c = config(server, "completion", None);
+            c.load.subset = 0.05;
+            c.load.subset_seed = seed;
+            c
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn resume_with_the_same_seed_is_accepted() {
+            let mut server = Server::new_async().await;
+            let dir = tempfile::tempdir().unwrap();
+            let gen_calls = mock_any(&mut server, "/v1/completions", 2).await;
+            run(&seeded(&server, Some(42)), dir.path()).await.unwrap();
+            gen_calls.assert_async().await;
+            let saved: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.path().join(RUN_CONFIG_FILE)).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                saved["subset_selection"],
+                crate::mmlu_pro::dataset::SEEDED_RULE
+            );
+            assert_eq!(saved["subset_seed"], 42);
+            assert_eq!(saved["subset"], 0.05);
+
+            let none = mock_any(&mut server, "/v1/completions", 0).await;
+            let result = run(&seeded(&server, Some(42)), dir.path()).await.unwrap();
+            none.assert_async().await;
+            assert_eq!(result.category_stats[CATEGORY].correct, 2);
+        }
+
+        /// 0.07 * 3.0 is 0.21000000000000002. serde_json reads it back as
+        /// 0.21 unless its `float_roundtrip` feature is on.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn seeded_resume_accepts_a_subset_with_a_long_decimal_form() {
+            let mut server = Server::new_async().await;
+            let dir = tempfile::tempdir().unwrap();
+            let mut c = seeded(&server, Some(42));
+            c.load.subset = 0.07 * 3.0;
+            let gen_calls = mock_any(&mut server, "/v1/completions", 2).await;
+            run(&c, dir.path()).await.unwrap();
+            gen_calls.assert_async().await;
+
+            let none = mock_any(&mut server, "/v1/completions", 0).await;
+            run(&c, dir.path()).await.unwrap();
+            none.assert_async().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn resume_with_another_seed_or_none_is_refused() {
+            let mut server = Server::new_async().await;
+            let dir = tempfile::tempdir().unwrap();
+            let gen_calls = mock_any(&mut server, "/v1/completions", 2).await;
+            run(&seeded(&server, Some(42)), dir.path()).await.unwrap();
+            gen_calls.assert_async().await;
+
+            let none = mock_any(&mut server, "/v1/completions", 0).await;
+            let msg = run(&seeded(&server, Some(43)), dir.path())
+                .await
+                .err()
+                .expect("resume with another seed must fail")
+                .to_string();
+            assert!(msg.contains("subset_seed: saved 42, now 43"), "{msg}");
+
+            let msg = run(&seeded(&server, None), dir.path())
+                .await
+                .err()
+                .expect("resume without the seed must fail")
+                .to_string();
+            assert!(
+                msg.contains(&format!(
+                    "subset_selection: saved {}, now first",
+                    crate::mmlu_pro::dataset::SEEDED_RULE
+                )),
+                "{msg}"
+            );
+            assert!(msg.contains("subset_seed: saved 42, now unset"), "{msg}");
+            assert!(
+                msg.contains("subset: saved 0.05, now not recorded"),
+                "{msg}"
+            );
+
+            let mut bigger = seeded(&server, Some(42));
+            bigger.load.subset = 0.1;
+            let msg = run(&bigger, dir.path())
+                .await
+                .err()
+                .expect("resume with another seeded subset size must fail")
+                .to_string();
+            assert!(msg.contains("subset: saved 0.05, now 0.1"), "{msg}");
+            none.assert_async().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn unseeded_results_from_an_older_release_resume_without_a_seed() {
+            let mut server = Server::new_async().await;
+            let dir = tempfile::tempdir().unwrap();
+            let gen_calls = mock_any(&mut server, "/v1/completions", 2).await;
+            run(&seeded(&server, None), dir.path()).await.unwrap();
+            gen_calls.assert_async().await;
+            // The run_config.json a release before subset seeds wrote.
+            let path = dir.path().join(RUN_CONFIG_FILE);
+            let mut saved: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved["subset_selection"], "first");
+            assert!(saved.get("subset_seed").is_none());
+            assert!(saved.get("subset").is_none());
+            saved.as_object_mut().unwrap().remove("subset_selection");
+            std::fs::write(&path, saved.to_string()).unwrap();
+
+            let none = mock_any(&mut server, "/v1/completions", 0).await;
+            let result = run(&seeded(&server, None), dir.path()).await.unwrap();
+            assert_eq!(result.category_stats[CATEGORY].correct, 2);
+
+            let msg = run(&seeded(&server, Some(1)), dir.path())
+                .await
+                .err()
+                .expect("a seeded run over unseeded results must fail")
+                .to_string();
+            assert!(msg.contains("subset_seed: saved unset, now 1"), "{msg}");
+
+            // Results from a release that wrote no run_config.json.
+            std::fs::remove_file(&path).unwrap();
+            let msg = run(&seeded(&server, Some(1)), dir.path())
+                .await
+                .err()
+                .expect("a seeded run over results without settings must fail")
+                .to_string();
+            assert!(msg.contains("no run_config.json"), "{msg}");
+            assert!(!path.exists());
+            none.assert_async().await;
         }
 
         /// Remove `stop` from the saved settings, as in a file written by a

@@ -58,6 +58,12 @@ pub enum Command {
         /// Fraction of items to keep per category, 0.0-1.0 (overrides config)
         #[arg(long)]
         subset: Option<f64>,
+        /// Pick the --subset questions as a random sample with this seed,
+        /// stratified by each question's source, instead of the first
+        /// questions of each category in file order (overrides config
+        /// load.subset_seed)
+        #[arg(long)]
+        subset_seed: Option<u64>,
         /// Number of concurrent requests (overrides config)
         #[arg(short = 'p', long)]
         concurrent_requests: Option<usize>,
@@ -242,5 +248,22 @@ mod tests {
     #[test]
     fn mmlu_pro_mode_flag_rejects_unknown_values() {
         assert!(mmlu_mode(&["--mode", "raw"]).is_err());
+    }
+
+    #[test]
+    fn mmlu_pro_subset_seed_flag_takes_any_u64() {
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["llm-perf", "mmlu-pro", "config.toml"];
+            argv.extend_from_slice(args);
+            match Cli::try_parse_from(argv).unwrap().command {
+                Command::MmluPro { subset_seed, .. } => subset_seed,
+                other => panic!("parsed as {other:?}"),
+            }
+        };
+        assert_eq!(parse(&[]), None);
+        assert_eq!(
+            parse(&["--subset-seed", "18446744073709551615"]),
+            Some(u64::MAX)
+        );
     }
 }
