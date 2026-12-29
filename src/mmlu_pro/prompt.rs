@@ -166,6 +166,7 @@ mod tests {
             answer_index: 0,
             cot_content: "Let's think...".to_string(),
             category: "math".to_string(),
+            src: String::new(),
         }];
 
         let messages = build_messages(
@@ -192,6 +193,7 @@ mod tests {
             answer_index: 0,
             cot_content: cot.to_string(),
             category: "math".to_string(),
+            src: String::new(),
         }
     }
 

@@ -116,6 +116,11 @@ pub struct LoadConfig {
     pub categories: Vec<String>,
     #[serde(default = "default_subset")]
     pub subset: f64,
+    /// With a seed, `subset` takes a seeded random sample of each category,
+    /// stratified by the question's `src`, instead of the first questions in
+    /// file order. See `dataset::select_seeded`.
+    #[serde(default)]
+    pub subset_seed: Option<u64>,
     #[serde(default = "default_concurrent_requests")]
     pub concurrent_requests: usize,
 }
@@ -138,6 +143,12 @@ pub struct LogConfig {
     pub verbosity: u8,
     #[serde(default)]
     pub log_prompt: bool,
+}
+
+impl LoadConfig {
+    pub fn subset_selection(&self) -> crate::mmlu_pro::dataset::SubsetSelection {
+        crate::mmlu_pro::dataset::SubsetSelection::from_seed(self.subset_seed)
+    }
 }
 
 impl Config {

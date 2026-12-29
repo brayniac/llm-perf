@@ -86,6 +86,12 @@ fn generate_text_report(
         config.load.concurrent_requests
     ));
     lines.push(format!("Subset: {}", config.load.subset));
+    if let Some(seed) = config.load.subset_seed {
+        lines.push(format!(
+            "Subset Selection: {} (seed {seed})",
+            config.load.subset_selection().rule()
+        ));
+    }
     lines.push(format!("Mode: {}", config.inference.mode));
     lines.push(format!("Shots: {}", config.inference.num_shots));
     match config.inference.max_context_tokens {
@@ -410,6 +416,13 @@ fn generate_json_report(
         "categories": category_results,
         "elapsed_seconds": round2(elapsed.as_secs_f64()),
     });
+
+    // Only seeded runs add these, so an unseeded report is unchanged.
+    if let Some(seed) = config.load.subset_seed {
+        report["config"]["subset_selection"] =
+            serde_json::json!(config.load.subset_selection().rule());
+        report["config"]["subset_seed"] = serde_json::json!(seed);
+    }
 
     if !config.comment.is_empty() {
         report["config"]["comment"] = serde_json::json!(config.comment);
@@ -740,6 +753,43 @@ mod tests {
         assert_eq!(comp["p50"], 200);
         assert_eq!(comp["p95"], 1000);
         assert_eq!(comp["max"], 4096);
+    }
+
+    #[test]
+    fn json_report_records_subset_seed_and_rule_only_when_seeded() {
+        let stats = HashMap::from([("math".to_string(), CategoryStats::default())]);
+        let dir = tempfile::tempdir().unwrap();
+        let config = sample_config();
+        generate_json_report(
+            &config,
+            "m",
+            &stats,
+            &TokenStats::default(),
+            Duration::ZERO,
+            dir.path(),
+        );
+        let unseeded = read_json_report(dir.path());
+        assert!(unseeded["config"].get("subset_seed").is_none());
+        assert!(unseeded["config"].get("subset_selection").is_none());
+
+        let mut seeded = sample_config();
+        seeded.load.subset = 0.05;
+        seeded.load.subset_seed = Some(42);
+        generate_json_report(
+            &seeded,
+            "m",
+            &stats,
+            &TokenStats::default(),
+            Duration::ZERO,
+            dir.path(),
+        );
+        let report = read_json_report(dir.path());
+        assert_eq!(report["config"]["subset"], 0.05);
+        assert_eq!(report["config"]["subset_seed"], 42);
+        assert_eq!(
+            report["config"]["subset_selection"],
+            crate::mmlu_pro::dataset::SEEDED_RULE
+        );
     }
 
     #[test]

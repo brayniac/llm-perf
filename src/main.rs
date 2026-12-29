@@ -232,6 +232,7 @@ fn run_mmlu_pro_mode(cmd: &Command) -> Result<()> {
         timeout,
         ref category,
         subset,
+        subset_seed,
         concurrent_requests,
         num_shots,
         mode,
@@ -264,6 +265,9 @@ fn run_mmlu_pro_mode(cmd: &Command) -> Result<()> {
     }
     if let Some(subset) = subset {
         config.load.subset = subset;
+    }
+    if let Some(seed) = subset_seed {
+        config.load.subset_seed = Some(seed);
     }
     if let Some(concurrent_requests) = concurrent_requests {
         config.load.concurrent_requests = concurrent_requests;
@@ -319,6 +323,12 @@ fn run_mmlu_pro_mode(cmd: &Command) -> Result<()> {
         eprintln!("  URL: {}", config.endpoint.base_url);
         eprintln!("  Concurrent Requests: {}", config.load.concurrent_requests);
         eprintln!("  Subset: {}", config.load.subset);
+        if let Some(seed) = config.load.subset_seed {
+            eprintln!(
+                "  Subset Selection: {} (seed {seed})",
+                config.load.subset_selection().rule()
+            );
+        }
         eprintln!("  Mode: {}", config.inference.mode);
         eprintln!("  Shots: {}", config.inference.num_shots);
         eprintln!("  Max Tokens: {}", config.inference.max_tokens);
@@ -334,7 +344,8 @@ fn run_mmlu_pro_mode(cmd: &Command) -> Result<()> {
         eprintln!();
 
         eprintln!("Loading MMLU-Pro dataset...");
-        let (test_data, val_data) = dataset::load_mmlu_pro(config.load.subset).await?;
+        let (test_data, val_data) =
+            dataset::load_mmlu_pro(config.load.subset, config.load.subset_selection()).await?;
 
         eprintln!(
             "Dataset loaded: {} categories, {} total test questions",

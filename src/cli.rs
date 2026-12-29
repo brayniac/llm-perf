@@ -58,6 +58,12 @@ pub enum Command {
         /// Fraction of items to keep per category, 0.0-1.0 (overrides config)
         #[arg(long)]
         subset: Option<f64>,
+        /// Pick the --subset questions as a random sample with this seed,
+        /// stratified by each question's source, instead of the first
+        /// questions of each category in file order (overrides config
+        /// load.subset_seed)
+        #[arg(long)]
+        subset_seed: Option<u64>,
         /// Number of concurrent requests (overrides config)
         #[arg(short = 'p', long)]
         concurrent_requests: Option<usize>,
