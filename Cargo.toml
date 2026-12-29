@@ -51,7 +51,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rmp-serde = "1.3"
 rmpv = "1.3"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# float_roundtrip: a float read back from a saved file equals the one written,
+# which the mmlu-pro resume check compares.
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 tempfile = "3.8"
 thiserror = "1.0"
 tiktoken-rs = "0.6"
