@@ -313,8 +313,23 @@ happened. A position's censored mass is the summed baseline probability of those
 entries, and `censored_mass_mean` is its mean over all positions. Forced reports
 also carry `context_tokens`, `scored_tokens` and `top_n`.
 
+The report also counts top-1 flips: positions where the first `top_logprobs`
+entries of the two captures differ. llama-server returns the entries in
+descending order of probability, so the first is the top-1 token and the count
+is exact whatever the top-N. Entries are compared by `id` when both have one,
+and by token string otherwise (a capture written before ids were recorded);
+`top1_positions_by_token` counts the positions compared by string, where two ids
+with the same text count as equal. The denominator, `top1_positions`, is the
+positions where both sides have at least one `top_logprobs` entry. A position
+with an empty list on either side is not counted as agreement: it is left out
+and counted in `top1_positions_unavailable`, and `top1_positions +
+top1_positions_unavailable` equals `num_positions_compared`. `top1_flips` is
+the number of flips and `top1_flip_rate` is `top1_flips / top1_positions`, or
+`null` when no position has entries on both sides.
+
 With `--format json`, the report has `per_prompt`, a list with one object per
-compared record: `prompt_index`, `mean_kl`, `max_kl` and `num_positions`. These
+compared record: `prompt_index`, `mean_kl`, `max_kl`, `num_positions`,
+`top1_positions`, `top1_flips` and `top1_flip_rate`. These
 keys are part of the output contract: slipway's KL adapter is being extended to
 read them to compute confidence intervals. The default console format omits `per_prompt`, including from the
 file `--output` writes.

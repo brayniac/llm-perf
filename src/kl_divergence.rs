@@ -23,6 +23,14 @@ pub struct PromptKl {
     pub mean_kl: f64,
     pub max_kl: f64,
     pub num_positions: usize,
+    /// This prompt's positions in the top-1 comparison: those where both
+    /// sides have at least one `top_logprobs` entry. See
+    /// [`KlReport::top1_positions`].
+    pub top1_positions: usize,
+    /// Positions among `top1_positions` where the two top-1 tokens differ.
+    pub top1_flips: usize,
+    /// `top1_flips / top1_positions`, or `null` when `top1_positions` is 0.
+    pub top1_flip_rate: Option<f64>,
 }
 
 /// Aggregate KL divergence statistics
@@ -44,6 +52,30 @@ pub struct KlReport {
     /// probability of baseline top-N entries missing from the candidate's
     /// top-N. Zero at an uncensored position.
     pub censored_mass_mean: f64,
+    /// Positions in the top-1 comparison: the positions counted in
+    /// `num_positions_compared` where both sides have at least one
+    /// `top_logprobs` entry. A position where either list is empty has no
+    /// top-1 token on that side; it is left out of this count and of
+    /// `top1_flips`, and counted in `top1_positions_unavailable`, so it never
+    /// counts as agreement.
+    pub top1_positions: usize,
+    /// Positions among `top1_positions` where the first `top_logprobs` entries
+    /// of the two sides differ: by `id` when both entries have one, else by
+    /// token string. llama-server returns the entries in descending order of
+    /// probability, so the first is the top-1 token.
+    pub top1_flips: usize,
+    /// `top1_flips / top1_positions`, or `null` when `top1_positions` is 0.
+    pub top1_flip_rate: Option<f64>,
+    /// Positions in `num_positions_compared` left out of the top-1
+    /// comparison because the baseline's or the candidate's `top_logprobs`
+    /// list is empty. `top1_positions + top1_positions_unavailable ==
+    /// num_positions_compared`.
+    pub top1_positions_unavailable: usize,
+    /// Positions among `top1_positions` compared by token string because the
+    /// first entry on one side or both has no `id` (a capture written before
+    /// ids were recorded). Two ids with the same piece text count as equal at
+    /// such a position.
+    pub top1_positions_by_token: usize,
     /// Forced mode: the number of context tokens C every passage was sent with.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u32>,
@@ -296,6 +328,7 @@ fn compute_kl_report(
 
     let mut censored_positions: usize = 0;
     let mut censored_mass_sum: f64 = 0.0;
+    let mut top1 = Top1Counts::default();
     let mut per_prompt_results: Vec<PromptKl> = Vec::new();
     let mut skipped = 0;
 
@@ -327,6 +360,7 @@ fn compute_kl_report(
         }
 
         let mut prompt_kl_values: Vec<f64> = Vec::new();
+        let mut prompt_top1 = Top1Counts::default();
 
         for pos in 0..num_positions {
             let base_token = &base_record.tokens[pos];
@@ -343,9 +377,15 @@ fn compute_kl_report(
                 censored_positions += 1;
             }
             censored_mass_sum += r.censored_mass;
+            prompt_top1.add(compare_top1(
+                &base_token.top_logprobs,
+                &cand_token.top_logprobs,
+            ));
             prompt_kl_values.push(r.kl);
             all_kl_values.push(r.kl);
         }
+
+        top1.merge(&prompt_top1);
 
         if include_per_prompt && !prompt_kl_values.is_empty() {
             let mean_kl = prompt_kl_values.iter().sum::<f64>() / prompt_kl_values.len() as f64;
@@ -359,6 +399,9 @@ fn compute_kl_report(
                 mean_kl,
                 max_kl,
                 num_positions: prompt_kl_values.len(),
+                top1_positions: prompt_top1.positions,
+                top1_flips: prompt_top1.flips,
+                top1_flip_rate: prompt_top1.rate(),
             });
         }
     }
@@ -378,6 +421,11 @@ fn compute_kl_report(
         num_positions_censored: censored_positions,
         censored_fraction: censored_positions as f64 / num_positions as f64,
         censored_mass_mean: censored_mass_sum / num_positions as f64,
+        top1_positions: top1.positions,
+        top1_flips: top1.flips,
+        top1_flip_rate: top1.rate(),
+        top1_positions_unavailable: top1.unavailable,
+        top1_positions_by_token: top1.by_token,
         context_tokens: forced.as_ref().map(|f| f.context_tokens),
         scored_tokens: forced.as_ref().map(|f| f.scored_tokens),
         top_n: forced.as_ref().map(|f| f.top_n),
@@ -388,6 +436,72 @@ fn compute_kl_report(
             None
         },
     })
+}
+
+/// How the top-1 tokens of the two sides at one position compare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Top1 {
+    /// Both first entries have an `id`, and they are equal (`flip` false) or
+    /// not.
+    ById { flip: bool },
+    /// The first entry on one side or both has no `id`, so the token strings
+    /// were compared.
+    ByToken { flip: bool },
+    /// The baseline's or the candidate's `top_logprobs` list is empty: no
+    /// top-1 token to compare.
+    Unavailable,
+}
+
+/// Compare the first `top_logprobs` entries of the two sides. llama-server
+/// returns the entries in descending order of probability, so the first is
+/// the top-1 token, whatever the top-N.
+fn compare_top1(p_top: &[crate::client::TopLogprob], q_top: &[crate::client::TopLogprob]) -> Top1 {
+    let (Some(p), Some(q)) = (p_top.first(), q_top.first()) else {
+        return Top1::Unavailable;
+    };
+    match (p.id, q.id) {
+        (Some(a), Some(b)) => Top1::ById { flip: a != b },
+        _ => Top1::ByToken {
+            flip: p.token != q.token,
+        },
+    }
+}
+
+/// Running top-1 counts, for one prompt or the whole report.
+#[derive(Debug, Clone, Copy, Default)]
+struct Top1Counts {
+    positions: usize,
+    flips: usize,
+    unavailable: usize,
+    by_token: usize,
+}
+
+impl Top1Counts {
+    fn add(&mut self, t: Top1) {
+        match t {
+            Top1::ById { flip } => {
+                self.positions += 1;
+                self.flips += usize::from(flip);
+            }
+            Top1::ByToken { flip } => {
+                self.positions += 1;
+                self.by_token += 1;
+                self.flips += usize::from(flip);
+            }
+            Top1::Unavailable => self.unavailable += 1,
+        }
+    }
+
+    fn merge(&mut self, o: &Self) {
+        self.positions += o.positions;
+        self.flips += o.flips;
+        self.unavailable += o.unavailable;
+        self.by_token += o.by_token;
+    }
+
+    fn rate(&self) -> Option<f64> {
+        (self.positions > 0).then(|| self.flips as f64 / self.positions as f64)
+    }
 }
 
 /// KL for one position, plus whether it was censored.
@@ -616,6 +730,27 @@ fn print_console_report(report: &KlReport, baseline_path: &Path, candidate_path:
         report.num_positions_censored,
         report.censored_fraction * 100.0
     );
+    match report.top1_flip_rate {
+        Some(rate) => println!(
+            "  Top-1 flips:      {} of {} ({:.2}%)",
+            report.top1_flips,
+            report.top1_positions,
+            rate * 100.0
+        ),
+        None => println!("  Top-1 flips:      n/a (no position with top_logprobs on both sides)"),
+    }
+    if report.top1_positions_unavailable > 0 {
+        println!(
+            "  Top-1 not compared: {} (empty top_logprobs on one side or both)",
+            report.top1_positions_unavailable
+        );
+    }
+    if report.top1_positions_by_token > 0 {
+        println!(
+            "  Top-1 by token text: {} (an entry without id)",
+            report.top1_positions_by_token
+        );
+    }
     println!();
     println!("  Aggregate KL Divergence (nats):");
     println!("    Mean:    {:.6}", report.aggregate.mean);
@@ -1237,5 +1372,170 @@ mod tests {
             r.censored_mass
         );
         assert_eq!(r.censored, want["censored"].as_bool().unwrap());
+    }
+
+    /// A chat record for prompt `i` whose positions have the given
+    /// `top_logprobs` lists.
+    fn top1_record(i: usize, positions: Vec<Vec<TopLogprob>>) -> LogprobRecord {
+        LogprobRecord {
+            prompt_index: i,
+            prompt: String::new(),
+            tokens: positions
+                .into_iter()
+                .map(|tops| TokenLogprob {
+                    id: None,
+                    token: "t".into(),
+                    logprob: -0.1,
+                    top_logprobs: tops,
+                })
+                .collect(),
+            context_tokens: None,
+            scored_tokens: None,
+            scored_ids: None,
+            mode: LogprobsMode::Chat,
+        }
+    }
+
+    #[test]
+    fn top1_flip_rate_of_equal_captures_is_zero() {
+        let pos = |a: u32, b: u32| vec![top("a", Some(a), 0.6), top("b", Some(b), 0.3)];
+        let recs = [
+            top1_record(0, vec![pos(1, 2), pos(3, 4)]),
+            top1_record(1, vec![pos(5, 6)]),
+        ];
+        let rep = compute_kl_report(&recs, &recs, true).unwrap();
+        assert_eq!(rep.top1_positions, 3);
+        assert_eq!(rep.top1_flips, 0);
+        assert_eq!(rep.top1_flip_rate, Some(0.0));
+        assert_eq!(rep.top1_positions_unavailable, 0);
+        assert_eq!(rep.top1_positions_by_token, 0);
+        for p in rep.per_prompt.unwrap() {
+            assert_eq!(p.top1_flips, 0);
+            assert_eq!(p.top1_flip_rate, Some(0.0));
+        }
+    }
+
+    #[test]
+    fn top1_flip_rate_counts_differing_positions() {
+        // Prompt 0: 4 positions, the top-1 id differs at positions 1 and 3.
+        // Prompt 1: 1 position, the same top-1 id. Aggregate 2 of 5.
+        let pos = |first: u32| vec![top("x", Some(first), 0.6), top("y", Some(99), 0.3)];
+        let b = [
+            top1_record(0, vec![pos(1), pos(2), pos(3), pos(4)]),
+            top1_record(1, vec![pos(7)]),
+        ];
+        let c = [
+            top1_record(0, vec![pos(1), pos(20), pos(3), pos(40)]),
+            top1_record(1, vec![pos(7)]),
+        ];
+        let rep = compute_kl_report(&b, &c, true).unwrap();
+        assert_eq!(rep.top1_positions, 5);
+        assert_eq!(rep.top1_flips, 2);
+        assert_eq!(rep.top1_flip_rate, Some(0.4));
+        let pp = rep.per_prompt.unwrap();
+        assert_eq!((pp[0].top1_positions, pp[0].top1_flips), (4, 2));
+        assert_eq!(pp[0].top1_flip_rate, Some(0.5));
+        assert_eq!((pp[1].top1_positions, pp[1].top1_flips), (1, 0));
+        assert_eq!(pp[1].top1_flip_rate, Some(0.0));
+    }
+
+    #[test]
+    fn top1_compares_ids_not_text_when_both_have_ids() {
+        // Two ids that decode to the same text are different tokens.
+        let b = [top1_record(0, vec![vec![top(" ", Some(78449), 0.6)]])];
+        let c = [top1_record(0, vec![vec![top(" ", Some(220), 0.6)]])];
+        let rep = compute_kl_report(&b, &c, false).unwrap();
+        assert_eq!((rep.top1_positions, rep.top1_flips), (1, 1));
+        assert_eq!(rep.top1_positions_by_token, 0);
+    }
+
+    #[test]
+    fn top1_without_ids_compares_token_strings() {
+        // No ids on either side; and one position where only the baseline
+        // has an id, which is also compared by text.
+        let b = [top1_record(
+            0,
+            vec![
+                vec![top("a", None, 0.6), top("b", None, 0.3)],
+                vec![top("a", None, 0.6), top("b", None, 0.3)],
+                vec![top("c", Some(3), 0.6)],
+                vec![top("c", Some(3), 0.6)],
+            ],
+        )];
+        let c = [top1_record(
+            0,
+            vec![
+                vec![top("a", None, 0.5), top("b", None, 0.4)],
+                vec![top("b", None, 0.5), top("a", None, 0.4)],
+                vec![top("c", None, 0.6)],
+                vec![top("d", None, 0.6)],
+            ],
+        )];
+        let rep = compute_kl_report(&b, &c, true).unwrap();
+        assert_eq!(rep.top1_positions, 4);
+        assert_eq!(rep.top1_positions_by_token, 4);
+        assert_eq!(rep.top1_flips, 2);
+        assert_eq!(rep.top1_flip_rate, Some(0.5));
+    }
+
+    #[test]
+    fn top1_position_without_entries_is_not_counted_as_agreement() {
+        // Position 0: equal top-1. Position 1: the baseline list is empty.
+        // Position 2: the candidate list is empty. Positions 1 and 2 are out
+        // of the denominator, so the rate is 0 of 1, not 0 of 3.
+        let b = [top1_record(
+            0,
+            vec![vec![top("a", None, 0.6)], vec![], vec![top("a", None, 0.6)]],
+        )];
+        let c = [top1_record(
+            0,
+            vec![vec![top("a", None, 0.6)], vec![top("z", None, 0.6)], vec![]],
+        )];
+        let rep = compute_kl_report(&b, &c, true).unwrap();
+        assert_eq!(rep.num_positions_compared, 3);
+        assert_eq!(rep.top1_positions, 1);
+        assert_eq!(rep.top1_positions_unavailable, 2);
+        assert_eq!(rep.top1_flips, 0);
+        assert_eq!(rep.top1_flip_rate, Some(0.0));
+        assert_eq!(
+            rep.top1_positions + rep.top1_positions_unavailable,
+            rep.num_positions_compared
+        );
+
+        // A prompt whose every position is empty on one side has no rate.
+        let b = [top1_record(0, vec![vec![]])];
+        let c = [top1_record(0, vec![vec![top("a", None, 0.6)]])];
+        let rep = compute_kl_report(&b, &c, true).unwrap();
+        assert_eq!(rep.top1_positions, 0);
+        assert_eq!(rep.top1_flip_rate, None);
+        assert_eq!(rep.per_prompt.unwrap()[0].top1_flip_rate, None);
+        let json = serde_json::to_value(compute_kl_report(&b, &c, true).unwrap()).unwrap();
+        assert!(json["top1_flip_rate"].is_null(), "{json}");
+        assert!(json["per_prompt"][0]["top1_flip_rate"].is_null(), "{json}");
+    }
+
+    #[test]
+    fn report_keeps_its_existing_keys() {
+        let recs = [top1_record(0, vec![vec![top("a", None, 0.6)]])];
+        let json = serde_json::to_value(compute_kl_report(&recs, &recs, true).unwrap()).unwrap();
+        for k in [
+            "mode",
+            "num_prompts_compared",
+            "num_positions_compared",
+            "num_prompts_skipped",
+            "num_positions_censored",
+            "censored_fraction",
+            "censored_mass_mean",
+            "aggregate",
+            "per_prompt",
+        ] {
+            assert!(json.get(k).is_some(), "missing {k}: {json}");
+        }
+        for k in ["prompt_index", "mean_kl", "max_kl", "num_positions"] {
+            assert!(
+                json["per_prompt"][0].get(k).is_some(),
+                "missing {k}: {json}"
+            );
+        }
     }
 }

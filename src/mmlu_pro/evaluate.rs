@@ -586,7 +586,7 @@ const RUN_CONFIG_FILE: &str = "run_config.json";
 /// it.
 ///
 /// - Saved results and a `run_config.json` that differs: refuse to resume.
-/// - Saved results and no `run_config.json` (written by an older llm-perf):
+/// - Saved results and no `run_config.json` (an older llm-perf wrote none):
 ///   they cannot be checked; warn and proceed. With a subset seed, refuse:
 ///   which questions the saved results cover is unknown.
 /// - No saved results: write this run's settings, replacing any
