@@ -105,6 +105,7 @@ fn load_parquet(path: &PathBuf) -> Result<Vec<Question>> {
             .downcast_ref::<StringArray>()
             .context("category column is not string")?;
         let srcs = src_col
+            .as_ref()
             .map(|c| {
                 c.as_any()
                     .downcast_ref::<StringArray>()
