@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.1.26] - 2026-12-30
+
 ### Features
 
 - `mmlu-pro` `report.json` adds `truncated` (replies with `finish_reason == "length"`), `no_answer` (replies with no answer text outside thinking tags), and `non_truncated_accuracy` (accuracy percentage among replies that were not truncated, or `null` when none were) in `overall` and each entry of `categories`, and adds `p50` and `p95` under `tokens.completion` (covering replies from the current invocation and omitted on a full resume, matching the rest of `tokens`). Matching lines are added to `report.txt` and `truncated`/`no_answer` to `<category>_summary.json`. All pre-existing `report.json` fields remain unchanged. Each `<category>_result.json` entry now records `finish_reason`, `reasoning_content` (when returned by a reasoning parser, including replies whose `content` is `null` or empty), and `completion_tokens`; older result files without these fields still load and resume. (brayniac/llm-perf#14)
