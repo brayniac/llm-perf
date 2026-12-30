@@ -62,7 +62,9 @@ pub struct KlReport {
     /// Positions among `top1_positions` where the first `top_logprobs` entries
     /// of the two sides differ: by `id` when both entries have one, else by
     /// token string. llama-server returns the entries in descending order of
-    /// probability, so the first is the top-1 token.
+    /// probability, so the first is the top-1 token. The order is not checked:
+    /// the count is wrong for a server that lists another token first, as vLLM
+    /// does with the sampled token.
     pub top1_flips: usize,
     /// `top1_flips / top1_positions`, or `null` when `top1_positions` is 0.
     pub top1_flip_rate: Option<f64>,
@@ -73,8 +75,8 @@ pub struct KlReport {
     pub top1_positions_unavailable: usize,
     /// Positions among `top1_positions` compared by token string because the
     /// first entry on one side or both has no `id` (a capture written before
-    /// ids were recorded). Two ids with the same piece text count as equal at
-    /// such a position.
+    /// ids were recorded, or from a server that sends none). Two ids with the
+    /// same piece text count as equal at such a position.
     pub top1_positions_by_token: usize,
     /// Forced mode: the number of context tokens C every passage was sent with.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -454,7 +456,9 @@ enum Top1 {
 
 /// Compare the first `top_logprobs` entries of the two sides. llama-server
 /// returns the entries in descending order of probability, so the first is
-/// the top-1 token, whatever the top-N.
+/// the top-1 token, whatever the top-N. The order is not checked: the result
+/// is wrong for a server that lists another token first, as vLLM does with
+/// the sampled token.
 fn compare_top1(p_top: &[crate::client::TopLogprob], q_top: &[crate::client::TopLogprob]) -> Top1 {
     let (Some(p), Some(q)) = (p_top.first(), q_top.first()) else {
         return Top1::Unavailable;
