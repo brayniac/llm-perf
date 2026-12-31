@@ -43,8 +43,10 @@ pub struct KlReport {
     pub num_prompts_skipped: usize,
     /// Positions where a token in the baseline's top-N fell outside the
     /// candidate's, so its probability was bounded rather than observed. A
-    /// non-zero share means the aggregate is a lower bound, not a measurement —
-    /// read it next to `mean`.
+    /// non-zero share means the aggregate is an estimate, not a measurement:
+    /// it can understate the full divergence, but it is not guaranteed to be
+    /// below it (the remainder bucket can push a censored position above its
+    /// full KL). Read it next to `mean`.
     pub num_positions_censored: usize,
     /// `num_positions_censored / num_positions_compared`, for convenience.
     pub censored_fraction: f64,
@@ -608,6 +610,14 @@ impl<'a> Side<'a> {
 /// happened, and `censored_mass` how much P probability it covered, since the
 /// aggregate alone cannot express how much of it is bounded rather than
 /// measured. See issue #173.
+///
+/// The position's value as a whole is not a lower bound on the full KL. At a
+/// censored position the remainder bucket compares P's mass outside P's top-N
+/// with Q's mass outside Q's own top-N, which is not a coarse-graining of the
+/// same tokens and can push the value up. That can outweigh the floor
+/// substitution, so a censored position (and a censored aggregate) is an
+/// estimate that can be above or below the full divergence; see
+/// `censored_position_can_exceed_full_kl`.
 fn compute_position_kl(
     p_top: &[crate::client::TopLogprob],
     q_top: &[crate::client::TopLogprob],
@@ -768,8 +778,9 @@ fn print_console_report(report: &KlReport, baseline_path: &Path, candidate_path:
         println!(
             "  NOTE: {:.1}% of positions had a baseline token outside the candidate's\n\
              \x20       top-N window. Their probability is bounded by the smallest the\n\
-             \x20       candidate returned, so these figures are a LOWER BOUND on the\n\
-             \x20       true divergence. Raise top_logprobs to narrow the window.",
+             \x20       candidate returned, so these figures are an ESTIMATE: they can\n\
+             \x20       understate the true divergence but are not guaranteed to be\n\
+             \x20       below it. Raise top_logprobs to narrow the window.",
             report.censored_fraction * 100.0
         );
         println!();
@@ -873,6 +884,38 @@ mod tests {
         );
         // ~ln(1/0.00248) = 6.0, i.e. Q's own smallest returned probability.
         assert!((r.kl - 6.0).abs() < 0.2, "expected ~6.0, got {}", r.kl);
+    }
+
+    #[test]
+    fn censored_position_can_exceed_full_kl() {
+        // A censored position is an estimate, not a lower bound on the full KL.
+        // Full distributions over {a, b, c, d}:
+        //   P = (0.50, 0.20, 0.19, 0.11), Q = (0.30, 0.05, 0.55, 0.10).
+        // With N = 2, P's top-2 is [a, b] and Q's is [c, a]: b is censored and
+        // scored at Q's floor 0.30, and P's remainder 0.30 is compared with
+        // Q's 0.15 (mass outside Q's own top-2).
+        let p = vec![
+            make_top_logprob("a", 0.50f64.ln()),
+            make_top_logprob("b", 0.20f64.ln()),
+        ];
+        let q = vec![
+            make_top_logprob("c", 0.55f64.ln()),
+            make_top_logprob("a", 0.30f64.ln()),
+        ];
+        let r = compute_position_kl(&p, &q, KeyBy::Token).unwrap();
+        assert!(r.censored);
+
+        let p_full = [0.50f64, 0.20, 0.19, 0.11];
+        let q_full = [0.30f64, 0.05, 0.55, 0.10];
+        let full: f64 = p_full
+            .iter()
+            .zip(q_full)
+            .map(|(p, q)| p * (p / q).ln())
+            .sum();
+
+        assert!((r.kl - 0.382).abs() < 1e-3, "{r:?}");
+        assert!((full - 0.341).abs() < 1e-3, "{full}");
+        assert!(r.kl > full, "censored {} vs full {full}", r.kl);
     }
 
     #[test]
